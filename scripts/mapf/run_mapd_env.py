@@ -1,0 +1,94 @@
+"""Run a policy in the MAPD multi-agent environment (``path_planning.envs.mapd``).
+
+::
+
+    python scripts/mapf/run_mapd_env.py --tasks config/tasks.yaml --agents config/agents.yaml \\
+        [--map path_planning/maps/2d/2d_mapd.yaml] [--policy neural_attf|greedy] \\
+        [--collision-mode hold|report|terminate] [--delay 0.0] [--horizon 2000] [--seed 42] [--gif]
+
+The fleet and the task stream come from the tasks file (agent types from the agents file; none: point
+particles), the parking spots from the map's ``non_task_endpoints``. Writes the solution summary to
+``path_planning/maps/2d/mapd_env/solution_<tasks>_<policy>.yaml`` (and a GIF with ``--gif``).
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import time
+
+_PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+for p in (_PROJECT_ROOT, os.path.dirname(os.path.abspath(__file__))):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from run_neural_attf import DEFAULT_MAP_YAML, _make_map_mapd, _to_native_yaml  # noqa: E402
+
+from path_planning.envs.mapd import MAPDParallelEnv  # noqa: E402
+from path_planning.envs.mapd.policies import GreedyPolicy, NeuralATTFPolicy  # noqa: E402
+from path_planning.tasks import TaskGenerator  # noqa: E402
+from path_planning.utils.util import points_to_roadmap_frame, set_global_seed, write_to_yaml  # noqa: E402
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--tasks", required=True)
+    ap.add_argument("--agents", default=None)
+    ap.add_argument("--map", default=DEFAULT_MAP_YAML)
+    ap.add_argument("--policy", choices=("neural_attf", "greedy"), default="neural_attf")
+    ap.add_argument("--collision-mode", choices=("hold", "report", "terminate"), default="hold")
+    ap.add_argument("--delay", type=float, default=0.0, help="per-tick probability an agent is held")
+    ap.add_argument("--horizon", type=int, default=2000)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--continuous", action="store_true", help="continuous roadmap (default: grid)")
+    ap.add_argument("--gif", action="store_true")
+    ap.add_argument("--out", default="path_planning/maps/2d/mapd_env")
+    args = ap.parse_args(argv)
+
+    set_global_seed(args.seed)
+    discrete = not args.continuous
+    generator = TaskGenerator.from_yaml(args.tasks, args.agents, seed=args.seed)
+    map_, agents, mapd, _, road_map = _make_map_mapd(args.map, discrete, generator.reach(),
+                                                     register_task_endpoints=not discrete, generator=generator)
+    parking = points_to_roadmap_frame(map_, mapd["non_task_endpoints"])
+    map_.set_endpoints(pickups=generator.goal_points(), deliveries=[], parking=parking)
+
+    env = MAPDParallelEnv(map_, generator, agents=agents, parking=parking,
+                          config={"horizon": args.horizon, "collision_mode": args.collision_mode,
+                                  "delay_probability": args.delay, "seed": args.seed})
+    obs, infos = env.reset(seed=args.seed)
+    if args.policy == "neural_attf":
+        bodied = generator.agent_types is not None
+        policy = NeuralATTFPolicy(map_, env.fleet, parking, heuristic_type="manhattan" if discrete else "euclidean",
+                                  low_level="sipp" if bodied else "grid")
+    else:
+        policy = GreedyPolicy(map_)
+
+    st = time.perf_counter()
+    total = 0.0
+    while env.agents:
+        obs, rewards, _, _, infos = env.step(policy.act(obs, infos, env.world()))
+        total += sum(rewards.values())
+    extra = {"policy": policy.name, "runtime": time.perf_counter() - st, "return": total,
+             "map_yaml": args.map, "tasks_yaml": args.tasks, "agents_yaml": args.agents}
+    if hasattr(policy, "stats"):
+        extra.update(policy.stats())
+    summary = env.summary(extra)
+    print(f"{policy.name}: completed {summary['completed_tasks']}/{summary['target_tasks']} tasks in "
+          f"{summary['steps']} ticks | collisions during the run {summary['collisions_during_run']} | "
+          f"schedule collision {summary['collision']} | return {total:.2f} | {summary['runtime']:.2f}s")
+
+    os.makedirs(args.out, exist_ok=True)
+    tag = f"{os.path.splitext(os.path.basename(args.tasks))[0]}_{policy.name}"
+    path = os.path.join(args.out, f"solution_{tag}.yaml")
+    write_to_yaml(_to_native_yaml(summary), path)
+    print(f"  saved {path}")
+    if args.gif:
+        gif = os.path.join(args.out, f"mapd_env_{tag}.gif")
+        env.save_animation(gif, road_map=road_map, skip_frames=1, intermediate_frames=1, speed=3)
+        print(f"  saved {gif}")
+    return summary
+
+
+if __name__ == "__main__":
+    main()

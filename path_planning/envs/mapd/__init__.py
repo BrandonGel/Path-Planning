@@ -1,0 +1,16 @@
+"""Lifelong MAPD as a multi-agent gym environment (PettingZoo ``ParallelEnv``); see ``env``.
+
+The kinematic backend and the task book need no extra packages; the environment itself needs
+``pettingzoo`` and ``gymnasium`` (the ``marl`` extra)."""
+from path_planning.envs.mapd.backends import Backend, KinematicBackend, StepResult
+from path_planning.envs.mapd.tasks import TaskBook
+
+
+def __getattr__(name):
+    if name in ("MAPDParallelEnv", "make_env"):
+        from path_planning.envs.mapd import env
+        return getattr(env, name)
+    raise AttributeError(name)
+
+
+__all__ = ["MAPDParallelEnv", "make_env", "Backend", "KinematicBackend", "StepResult", "TaskBook"]

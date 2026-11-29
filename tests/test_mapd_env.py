@@ -1,0 +1,243 @@
+"""The MAPD multi-agent environment (``path_planning.envs.mapd``): the PettingZoo API, task claims and
+completion, low-level commands, the collision modes, episode ends, and Neural-ATTF driven through the
+environment reproducing ``Simulation`` (the executor ``solve_mapd`` uses) step for step."""
+
+import random
+import unittest
+
+import pytest
+
+pytest.importorskip("pettingzoo")
+
+from path_planning.agent import Agent  # noqa: E402
+from path_planning.common.world.collision_checking.sweep.agent_shape import Rectangle  # noqa: E402
+from path_planning.envs.mapd import MAPDParallelEnv  # noqa: E402
+from path_planning.envs.mapd.policies import GreedyPolicy, NeuralATTFPolicy  # noqa: E402
+from path_planning.multi_agent_planner.decentralized.neural_attf.neural_attf import NeuralATTF  # noqa: E402
+from path_planning.multi_agent_planner.decentralized.neural_attf.simulation import Simulation  # noqa: E402
+from path_planning.tasks import TaskGenerator  # noqa: E402
+from path_planning.utils.checker import check_collision_bodies  # noqa: E402
+from tests.test_neural_attf_shapes import RECT, _room_map  # noqa: E402
+
+DISC = Agent.disc(0.3, 1.0)
+FORK = Agent(Rectangle(0.7, 0.4), max_speed=0.5, type="forklift")
+
+
+def _run(env, policy, seed=0):
+    obs, infos = env.reset(seed=seed)
+    while env.agents:
+        obs, _, _, _, infos = env.step(policy.act(obs, infos, env.world()))
+    return env
+
+
+class TestAPI(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.map_ = _room_map()
+
+    def _env(self, **config):
+        agents = [{"name": "a", "start": (3.5, 3.5), "agent": DISC}, {"name": "b", "start": (9.5, 3.5), "agent": FORK}]
+        tasks = [{"task_name": "t0", "start_time": 0, "waypoints": [(5.5, 5.5), (8.5, 5.5)]},
+                 {"task_name": "fork", "start_time": 0, "waypoints": [(12.5, 8.5)], "types": ["forklift"]},
+                 {"task_name": "late", "start_time": 3, "waypoints": [(4.5, 9.5)]}]
+        return MAPDParallelEnv(self.map_, tasks, agents=agents, config={"horizon": 40, **config})
+
+    def test_parallel_api(self):
+        from pettingzoo.test import parallel_api_test
+        parallel_api_test(self._env(), num_cycles=30)
+
+    def test_path_action_completes_a_two_leg_task(self):
+        env = self._env()
+        env.reset(seed=0)
+        path = [(3.5, 3.5), (4.5, 4.5), (5.5, 5.5), (6.5, 5.5), (7.5, 5.5), (8.5, 5.5)]
+        _, rewards, _, _, infos = env.step({"a": {"claim": "t0", "path": path}})
+        self.assertIsNone(infos["a"]["claim_error"])
+        self.assertEqual(infos["a"]["consumed"], 1)               # one entry a tick (no via_t: by speed 1)
+        for _ in range(3):
+            env.step({})                                          # no action: keeps following the path
+        _, rewards, _, _, infos = env.step({})
+        self.assertEqual(infos["a"]["completed"], "t0")
+        self.assertEqual(rewards["a"], 1.0)
+        self.assertEqual(env.book.stats()["t0"]["completed"], 5)
+        self.assertNotIn("a", env.book.claim_of)
+
+    def test_pose_commands_are_capped_by_speed_and_complete_a_task(self):
+        env = self._env()
+        env.reset(seed=0)
+        env.step({"b": {"claim": "fork", "pose": (12.5, 8.5)}})
+        moved = sum((p - q) ** 2 for p, q in zip(env.poses["b"], (9.5, 3.5))) ** 0.5
+        self.assertAlmostEqual(moved, 0.5)                        # the forklift's max_speed x dt
+        done = None
+        for _ in range(20):
+            _, _, _, _, infos = env.step({"b": {"pose": (12.5, 8.5)}})
+            done = done or infos["b"]["completed"]
+        self.assertEqual(done, "fork")
+
+    def test_velocity_command_and_static_check(self):
+        env = self._env()
+        env.reset(seed=0)
+        env.step({"a": {"velocity": (3.0, 0.0)}})                 # capped at max_speed 1
+        self.assertEqual(env.poses["a"], (4.5, 3.5))
+        env.step({"a": {"pose": (4.5, 2.5)}})                    # the last free row of the room
+        _, _, _, _, infos = env.step({"a": {"pose": (4.5, -3.0)}})  # into the wall below it
+        self.assertTrue(infos["a"]["blocked"])
+        self.assertEqual(env.poses["a"], (4.5, 2.5))
+
+    def test_claim_rules(self):
+        env = self._env()
+        env.reset(seed=0)
+        _, _, _, _, infos = env.step({"a": {"claim": "fork"}, "b": {"claim": "t0"}})
+        self.assertIn("forklift", infos["a"]["claim_error"])      # an amr may not take the forklift task
+        self.assertIsNone(infos["b"]["claim_error"])
+        _, _, _, _, infos = env.step({"a": {"claim": "t0"}})
+        self.assertIn("claimed by 'b'", infos["a"]["claim_error"])
+        _, _, _, _, infos = env.step({"a": {"claim": "late"}})    # at t = 2: not released before t = 3
+        self.assertIn("unknown task", infos["a"]["claim_error"])
+        _, _, _, _, infos = env.step({"a": {"claim": "late"}})
+        self.assertIsNone(infos["a"]["claim_error"])
+        _, _, _, _, infos = env.step({"a": {"claim": 7}})          # gym form: index beyond the observation
+        self.assertIn("observation", infos["a"]["claim_error"])
+
+    def test_gym_action_form(self):
+        env = self._env()
+        obs, _ = env.reset(seed=0)
+        self.assertEqual(obs["a"]["tasks"][0, -1], 1.0)           # t0 visible to a; the forklift task is not
+        self.assertEqual(obs["a"]["tasks"][1, -1], 0.0)
+        env.step({"a": {"mode": 1, "target": (4.5, 3.5), "velocity": (0.0, 0.0), "claim": 1}})
+        self.assertEqual(env.poses["a"], (4.5, 3.5))
+        self.assertEqual(env.book.claim_of["a"], "t0")
+
+    def test_truncated_at_the_horizon(self):
+        env = self._env(horizon=3)
+        env.reset(seed=0)
+        for _ in range(2):
+            _, _, term, trunc, _ = env.step({})
+            self.assertFalse(trunc["a"] or term["a"])
+        _, _, term, trunc, _ = env.step({})
+        self.assertTrue(trunc["a"] and not term["a"])
+        self.assertEqual(env.agents, [])
+
+
+class TestCollisionModes(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.map_ = _room_map()
+
+    def _head_on(self, mode):
+        agents = [{"name": "a", "start": (5.5, 7.5), "agent": DISC}, {"name": "b", "start": (9.5, 7.5), "agent": DISC}]
+        env = MAPDParallelEnv(self.map_, [{"task_name": "t", "start_time": 0, "waypoints": [(15.5, 7.5)]}],
+                              agents=agents, config={"collision_mode": mode, "horizon": 10})
+        env.reset(seed=0)
+        line = [(x + 0.5, 7.5) for x in range(5, 10)]
+        actions = {"a": {"path": line}, "b": {"path": line[::-1]}}
+        out = []
+        while env.agents:
+            out.append(env.step(actions))
+            actions = {}
+        return env, out
+
+    def test_hold_keeps_the_bodies_apart(self):
+        env, out = self._head_on("hold")
+        self.assertTrue(any(infos["a"]["held"] for *_, infos in out))
+        self.assertEqual(env.n_collisions, 0)
+        self.assertEqual(check_collision_bodies(env.schedule(), {"a": DISC, "b": DISC}, self.map_, verbose=False), {})
+
+    def test_report_counts_and_penalises(self):
+        env, out = self._head_on("report")
+        self.assertGreater(env.n_collisions, 0)
+        self.assertTrue(any(rewards["a"] < 0 for _, rewards, *_ in out))
+        self.assertTrue(env.summary()["collision"])
+        self.assertEqual(len(out), 10)                            # runs to the horizon
+
+    def test_terminate_ends_the_episode(self):
+        env, out = self._head_on("terminate")
+        _, _, term, _, infos = out[-1]
+        self.assertTrue(term["a"])
+        self.assertEqual(infos["a"]["collided_with"], ["b"])
+        self.assertLess(len(out), 10)
+
+
+class TestNeuralATTFThroughTheEnv(unittest.TestCase):
+    """The same instance as ``test_neural_attf_shapes.TestEndToEnd``, once through ``Simulation`` and once
+    through the environment with ``NeuralATTFPolicy``: the executed schedules must be identical (the env
+    finishes one tick earlier: it counts a task done on arrival, the planner at its next tick)."""
+
+    STARTS = [(3.5, 3.5), (17.5, 3.5), (3.5, 11.5), (17.5, 11.5)]
+    PARKING = STARTS + [(10.5, 2.5), (10.5, 12.5)]
+    TASKS = [
+        {"task_name": "t0", "start_time": 0, "waypoints": [(4.5, 7.5), (16.5, 7.5)]},
+        {"task_name": "t1", "start_time": 0, "waypoints": [(16.5, 8.5), (4.5, 8.5)]},
+        {"task_name": "t2", "start_time": 1, "waypoints": [(10.5, 4.5), (10.5, 10.5)]},
+        {"task_name": "t3", "start_time": 2, "waypoints": [(11.5, 10.5), (11.5, 4.5)]},
+    ]
+
+    def _compare(self, bodies, low_level="sipp", delay=0.0, dt=1.0):
+        map_ = _room_map(max(b.reach for b in bodies))
+        agents = [{"name": f"a{i}", "start": s, "agent": bodies[i % len(bodies)]} for i, s in enumerate(self.STARTS)]
+        kw = {"heuristic_type": "manhattan", "low_level": low_level, "timestep_duration": dt}
+        planner = NeuralATTF(map_, agents, self.PARKING, **kw)
+        sim = Simulation(tasks=[], agents=agents, delay_probability=delay, rng=random.Random(3), timestep_duration=dt)
+        while planner.get_completed_tasks() < len(self.TASKS) and sim.get_time() < 150:
+            new = [t for t in self.TASKS if t["start_time"] == sim.get_time()]
+            if new:
+                planner.update_tasks(sim.get_time(), new)
+            sim.time_forward(planner)
+        ref = sim.get_actual_paths()
+
+        env = MAPDParallelEnv(map_, self.TASKS, agents=agents, parking=self.PARKING,
+                              config={"dt": dt, "delay_probability": delay, "horizon": 150})
+        env.reset(seed=3)
+        _run(env, NeuralATTFPolicy(map_, env.fleet, self.PARKING, **kw), seed=3)
+        got = env.schedule()
+        self.assertEqual(env.book.completed, len(self.TASKS))
+        self.assertEqual(planner.get_completed_tasks(), len(self.TASKS))
+        for name in ref:
+            self.assertEqual(got[name], ref[name][:len(got[name])], name)
+            self.assertLessEqual(len(ref[name]) - len(got[name]), 3)
+        summary = env.summary()
+        self.assertFalse(summary["collision"])
+        self.assertTrue(summary["success"])
+
+    def test_rectangles_on_sipp(self):
+        self._compare([RECT])
+
+    def test_mixed_fleet_with_delays_and_long_ticks(self):
+        self._compare([RECT, DISC], delay=0.1, dt=2.0)
+
+    def test_grid_low_level(self):
+        self._compare([Agent(Rectangle(0.8, 0.3))], low_level="grid")
+
+
+class TestGeneratorAndGreedy(unittest.TestCase):
+    def _greedy(self, mode):
+        types = {"amr": DISC, "forklift": FORK}
+        gen = TaskGenerator({"agents": {"amr": 2, "forklift": 1},
+                             "tasks": {"p": {"goals": [[5.5, 9.5], [15.5, 9.5]], "types": ["forklift"]},
+                                       "q": [[6.5, 4.5], [14.5, 4.5]], "r": [12.5, 11.5]},
+                             "mode": "repeated", "count": 2, "frequency": 0.2}, types, random.Random(1))
+        map_ = _room_map(FORK.reach)
+        env = MAPDParallelEnv(map_, gen, config={"horizon": 300, "collision_mode": mode})
+        return env, GreedyPolicy(map_)
+
+    def test_generator_fleet_repeated_tasks_and_greedy_policy(self):
+        env, policy = self._greedy("report")
+        _run(env, policy, seed=0)
+        summary = env.summary({"policy": "greedy"})
+        self.assertEqual(summary["target_tasks"], 6)
+        self.assertEqual(summary["completed_tasks"], 6)
+        self.assertTrue(summary["success"] is False or env.n_collisions == 0)
+        self.assertTrue(all(s["agent"] == "agent2" for n, s in summary["task_stats"].items() if n.startswith("p")))
+        # an episode is reproducible, and the generator is not used up by it
+        first = env.schedule()
+        _run(env, policy, seed=0)
+        self.assertEqual(env.schedule(), first)
+
+    def test_greedy_under_hold_never_overlaps(self):
+        env, policy = self._greedy("hold")              # uncoordinated agents may deadlock, but never touch
+        _run(env, policy, seed=0)
+        self.assertFalse(env.summary()["collision"])
+        self.assertEqual(env.n_collisions, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
