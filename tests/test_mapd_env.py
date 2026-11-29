@@ -2,9 +2,11 @@
 completion, low-level commands, the collision modes, episode ends, and Neural-ATTF driven through the
 environment reproducing ``Simulation`` (the executor ``solve_mapd`` uses) step for step."""
 
+import os
 import random
 import unittest
 
+import numpy as np
 import pytest
 
 pytest.importorskip("pettingzoo")
@@ -116,6 +118,36 @@ class TestAPI(unittest.TestCase):
         _, _, term, trunc, _ = env.step({})
         self.assertTrue(trunc["a"] and not term["a"])
         self.assertEqual(env.agents, [])
+
+    def test_render_rgb_array_and_save_frames(self):
+        import matplotlib
+        matplotlib.use("Agg")
+        from path_planning.envs.mapd import save_frames
+        agents = [{"name": "a", "start": (3.5, 3.5), "agent": DISC},
+                  {"name": "b", "start": (9.5, 3.5), "agent": FORK.replace(clearance=0.1)},
+                  {"name": "c", "start": (3.5, 8.5)}]                    # no body: drawn as a small disc
+        tasks = [{"task_name": "t0", "start_time": 0, "waypoints": [(5.5, 5.5), (8.5, 5.5)]}]
+        env = MAPDParallelEnv(self.map_, tasks, agents=agents, parking=[(1.5, 1.5)], config={"horizon": 5},
+                              render_mode="rgb_array", render_kwargs={"trail": 3})
+        env.reset(seed=0)
+        frames = [env.render()]
+        env.step({"a": {"claim": "t0", "path": [(4.5, 4.5), (5.5, 5.5)]}})
+        frames.append(env.render())
+        self.assertEqual(frames[0].ndim, 3)
+        self.assertEqual(frames[0].shape, frames[1].shape)
+        self.assertEqual(frames[0].dtype, np.uint8)
+        self.assertFalse(np.array_equal(frames[0], frames[1]))       # the agent moved
+        renderer = env._renderer
+        env.close()
+        self.assertIsNone(renderer.vis)
+        self.assertIsNone(MAPDParallelEnv(self.map_, tasks, agents=agents).render())   # no render_mode
+        with pytest.raises(ValueError):
+            MAPDParallelEnv(self.map_, tasks, agents=agents, render_mode="ansi")
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "run.gif")
+            save_frames(frames, path, fps=5)
+            self.assertGreater(os.path.getsize(path), 0)
 
 
 class TestCollisionModes(unittest.TestCase):

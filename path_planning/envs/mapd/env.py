@@ -28,7 +28,6 @@ terminate), ``delay_probability``, ``seed``, ``goal_tolerance`` (how close count
 from __future__ import annotations
 
 import copy
-import math
 import random
 
 import numpy as np
@@ -65,9 +64,11 @@ class MAPDParallelEnv(ParallelEnv):
     - ``backend``: a ``Backend``; default ``KinematicBackend`` with the config's collision mode and delays.
     """
 
-    metadata = {"name": "mapd_v0", "render_modes": ["rgb_array"], "is_parallelizable": True}
+    metadata = {"name": "mapd_v0", "render_modes": ["human", "rgb_array"], "render_fps": 10,
+                "is_parallelizable": True}
 
-    def __init__(self, graph_map, tasks, agents=None, parking=None, config=None, backend=None, render_mode=None):
+    def __init__(self, graph_map, tasks, agents=None, parking=None, config=None, backend=None, render_mode=None,
+                 render_kwargs=None):
         cfg = dict(config or {})
         unknown = set(cfg) - set(DEFAULTS)
         if unknown:
@@ -82,7 +83,11 @@ class MAPDParallelEnv(ParallelEnv):
         self._template = copy.deepcopy(generator)
         self._given_agents = None if agents is None else [dict(a) for a in agents]
         self.parking = [tuple(p) for p in (parking or [])]
+        if render_mode is not None and render_mode not in self.metadata["render_modes"]:
+            raise ValueError(f"render_mode must be one of {self.metadata['render_modes']}, got {render_mode!r}")
         self.render_mode = render_mode
+        self.render_kwargs = dict(render_kwargs or {})
+        self._renderer = None
         self.backend = backend or KinematicBackend(graph_map, self.config["collision_mode"],
                                                    self.config["delay_probability"])
         if self.config["collision_mode"] not in self.backend.collision_modes:
@@ -140,6 +145,7 @@ class MAPDParallelEnv(ParallelEnv):
         self.agents = list(self.possible_agents)
         self.last_held, self.last_delayed, self.delayed_order = set(), set(), []
         self.n_collisions, self.collisions = 0, []
+        self.last_collided = set()
         self.times_delayed = {name: 0 for name in self.possible_agents}
         self.new_tasks = self.book.add(self.generator.release(0), 0)
         self.done_tasks = []
@@ -147,6 +153,8 @@ class MAPDParallelEnv(ParallelEnv):
         infos = {name: {"consumed": 0, "held": False, "delayed": False, "blocked": False,
                         "claim": None, "claim_error": None, "completed": None, "collided_with": []}
                  for name in self.agents}
+        if self.render_mode == "human":
+            self.render()
         return obs, infos
 
     def _observe(self):
@@ -235,6 +243,7 @@ class MAPDParallelEnv(ParallelEnv):
             partners[b].append(a)
             self.collisions.append({"agents": (a, b), "t": float(when)})
         self.n_collisions += len(result.collisions)
+        self.last_collided = {a for pair in result.collisions for a in pair}
 
         cfg = self.config
         rewards = {name: cfg["task_reward"] * (name in completed) - cfg["collision_penalty"] * len(partners[name])
@@ -248,6 +257,8 @@ class MAPDParallelEnv(ParallelEnv):
                         "claim_error": claim_error.get(name), "completed": completed.get(name),
                         "collided_with": partners[name]} for name in self.agents}
         obs = self._observe()
+        if self.render_mode == "human":
+            self.render()
         if finished or crashed or self.t >= self.horizon:
             self.agents = []
         return obs, rewards, terminations, truncations, infos
@@ -309,33 +320,16 @@ class MAPDParallelEnv(ParallelEnv):
 
     # ------------------------------------------------------------------ rendering
     def render(self):
-        """``render_mode="rgb_array"``: the map, the open tasks' waypoints and the agents (bounding discs)."""
-        if self.render_mode != "rgb_array":
+        """Draw the current state with ``MAPDRenderer`` (see ``render``): ``"rgb_array"`` returns an
+        ``(H, W, 3)`` uint8 image, ``"human"`` updates a live window (called by ``reset`` and ``step``),
+        no ``render_mode``: None. ``render_kwargs`` (constructor) are passed to the renderer."""
+        if self.render_mode is None:
             return None
-        import matplotlib
-        matplotlib.use("Agg")
-        from matplotlib.patches import Circle
-
-        from path_planning.common.visualizer.visualizer_2d import Visualizer2D
-        vis = Visualizer2D()
-        vis.plot_grid_map(self.graph_map)
-        top = max(vis.zorder.values()) + 1                       # above the map layers
-        for name in self.book.open_tasks():
-            wps = np.asarray(self.book.tasks[name]["waypoints"])
-            vis.ax.plot(wps[:, 0], wps[:, 1], "x--", lw=0.8, ms=5, zorder=top)
-        for k, name in enumerate(self.possible_agents):
-            p, body = self.poses[name], self.bodies[name]
-            color = f"C{k % 10}"
-            vis.ax.add_patch(Circle(p[:2], max(body.reach if body else 0.0, 0.2), alpha=0.8, color=color,
-                                    zorder=top + 1))
-            yaw = observations._yaw(self.headings.get(name))
-            vis.ax.arrow(p[0], p[1], 0.4 * math.cos(yaw), 0.4 * math.sin(yaw), width=0.05, color="k",
-                         zorder=top + 2)
-        vis.ax.set_title(f"t = {self.t}  done {self.book.completed}")
-        vis.fig.canvas.draw()
-        img = np.asarray(vis.fig.canvas.buffer_rgba())[..., :3].copy()
-        vis.close()
-        return img
+        if self._renderer is None:
+            from path_planning.envs.mapd.render import MAPDRenderer
+            kwargs = {"fps": self.metadata["render_fps"], **self.render_kwargs}
+            self._renderer = MAPDRenderer(self, self.render_mode, **kwargs)
+        return self._renderer.render()
 
     def save_animation(self, path: str, **kwargs) -> None:
         """The executed schedule as an animation (``Visualizer2D.animate``)."""
@@ -347,6 +341,9 @@ class MAPDParallelEnv(ParallelEnv):
         vis.close()
 
     def close(self):
+        if self._renderer is not None:
+            self._renderer.close()
+            self._renderer = None
         self.backend.close()
 
 
