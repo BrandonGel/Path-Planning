@@ -99,3 +99,96 @@ def build(env, name, unclaimed=None):
         other_agents_obs[row, dim:] = [math.cos(other_yaw), math.sin(other_yaw),
                                        other_body.reach if other_body else 0.0, 1.0]
     return {"self": agent_obs, "task": task_obs, "tasks": tasks_obs, "agents": other_agents_obs}, visible
+
+
+class ObservationBuilder:
+    """Every agent's observation of one tick at once, vectorized: the same values as ``build`` (which stays
+    the readable definition) in a few numpy calls instead of a Python sort per agent. Squared distances are
+    sorted (stable), so ties keep ``build``'s order: other agents in ``possible_agents`` order, tasks in
+    release order. Per-agent constants and per-task arrays are cached (tasks never change once released)."""
+
+    def __init__(self, env):
+        self.names = list(env.possible_agents)
+        self.index = {name: i for i, name in enumerate(self.names)}
+        bodies = [env.bodies[n] for n in self.names]
+        self.speed = np.array([(b.max_speed or 0.0) if b else 0.0 for b in bodies])
+        self.reach = np.array([b.reach if b else 0.0 for b in bodies])
+        self.types = [env.types[n] for n in self.names]
+        self._task = {}        # task name -> (first waypoint, last waypoint, n waypoints, allowed mask over agents)
+
+    def _task_arrays(self, task_book, task_name):
+        cached = self._task.get(task_name)
+        if cached is None:
+            waypoints = task_book.tasks[task_name]["waypoints"]
+            allowed = np.array([task_book.allowed(task_name, n, t) for n, t in zip(self.names, self.types)])
+            cached = self._task[task_name] = (np.asarray(waypoints[0], dtype=float),
+                                              np.asarray(waypoints[-1], dtype=float), len(waypoints), allowed)
+        return cached
+
+    def build_all(self, env, unclaimed):
+        """``({name: observation}, {name: visible task names})`` for the agents in ``env.agents``."""
+        dim, K, M = env.dim, env.k_tasks, env.m_agents
+        task_book = env.task_book
+        N = len(self.names)
+        pos = np.array([env.poses[n] for n in self.names], dtype=float)                  # (N, D)
+        yaw = np.array([yaw_of(env.headings.get(n)) for n in self.names])
+        cos, sin = np.cos(yaw), np.sin(yaw)
+        held = np.array([n in env.last_held for n in self.names], dtype=float)
+        claimed = np.array([n in task_book.claim_of for n in self.names], dtype=float)
+
+        # "agents": the M nearest others (self excluded), stable by squared distance
+        d2 = ((pos[:, None, :] - pos[None, :, :]) ** 2).sum(-1)                          # (N, N)
+        np.fill_diagonal(d2, np.inf)
+        m = min(M, N - 1)
+        near = np.argsort(d2, axis=1, kind="stable")[:, :m]                              # (N, m)
+
+        # "tasks": the K nearest allowed unclaimed tasks, stable by squared distance to the first waypoint
+        T = len(unclaimed)
+        if T:
+            arrays = [self._task_arrays(task_book, n) for n in unclaimed]
+            first = np.stack([a[0] for a in arrays])                                     # (T, D)
+            last = np.stack([a[1] for a in arrays])
+            n_wp = np.array([a[2] for a in arrays], dtype=float)
+            waited = np.array([env.t - task_book.released_at[n] for n in unclaimed], dtype=float)
+            allowed = np.stack([a[3] for a in arrays], axis=1)                           # (N, T)
+            t2 = ((pos[:, None, :] - first[None, :, :]) ** 2).sum(-1)
+            t2[~allowed] = np.inf
+            k = min(K, T)
+            best = np.argsort(t2, axis=1, kind="stable")[:, :k]                          # (N, k)
+
+        obs, visible = {}, {}
+        for name in env.agents:
+            i = self.index[name]
+            here = pos[i]
+            agent_obs = np.zeros(dim + 6, dtype=np.float32)
+            agent_obs[:dim] = here
+            agent_obs[dim:] = [cos[i], sin[i], self.speed[i], self.reach[i], held[i], claimed[i]]
+
+            task_obs = np.zeros(dim + 2, dtype=np.float32)
+            waypoint, left = task_book.target(name)
+            if waypoint is not None:
+                task_obs[:dim] = np.asarray(waypoint) - here
+                task_obs[dim:] = [left, 1.0]
+
+            tasks_obs = np.zeros((K, 2 * dim + 3), dtype=np.float32)
+            names_i = []
+            if T:
+                rows = best[i][np.isfinite(t2[i, best[i]])]
+                r = len(rows)
+                tasks_obs[:r, :dim] = first[rows] - here
+                tasks_obs[:r, dim:2 * dim] = last[rows] - here
+                tasks_obs[:r, 2 * dim] = n_wp[rows]
+                tasks_obs[:r, 2 * dim + 1] = waited[rows]
+                tasks_obs[:r, 2 * dim + 2] = 1.0
+                names_i = [unclaimed[j] for j in rows]
+
+            others = near[i]
+            other_agents_obs = np.zeros((M, dim + 4), dtype=np.float32)
+            other_agents_obs[:m, :dim] = pos[others] - here
+            other_agents_obs[:m, dim] = cos[others]
+            other_agents_obs[:m, dim + 1] = sin[others]
+            other_agents_obs[:m, dim + 2] = self.reach[others]
+            other_agents_obs[:m, dim + 3] = 1.0
+            obs[name] = {"self": agent_obs, "task": task_obs, "tasks": tasks_obs, "agents": other_agents_obs}
+            visible[name] = names_i
+        return obs, visible

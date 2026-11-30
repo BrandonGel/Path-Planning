@@ -276,6 +276,37 @@ class TestGeneratorAndGreedy(unittest.TestCase):
         _run(env, policy, seed=0)
         self.assertEqual(env.schedule(), first)
 
+    def test_vectorized_observations_match_build(self):
+        """``ObservationBuilder`` (what the env uses) gives ``observations.build``'s values and visible
+        tasks at every tick: bodies, a type-restricted task, claims, ties, small K / M."""
+        from path_planning.envs.mapd import observations
+        env, policy = self._greedy("report")
+        env.k_tasks, env.m_agents = 2, 1
+        obs, infos = env.reset(seed=0)
+        checked = 0
+        while env.agents:
+            unclaimed = env.task_book.unclaimed()
+            for name in env.agents:
+                ref, visible = observations.build(env, name, unclaimed)
+                self.assertEqual(env.visible[name], visible)
+                for key in ref:
+                    np.testing.assert_allclose(obs[name][key], ref[key], rtol=0, atol=1e-6)
+                checked += 1
+            obs, _, _, _, infos = env.step(policy.act(obs, infos, env.world()))
+        self.assertGreater(checked, 50)
+
+    def test_observations_none(self):
+        env, policy = self._greedy("report")
+        full = _run(env, policy, seed=0).schedule()
+        env2, policy2 = self._greedy("report")
+        env2.config["observations"] = "none"
+        obs, _ = env2.reset(seed=0)
+        self.assertTrue(all(o is None for o in obs.values()))
+        self.assertEqual(_run(env2, policy2, seed=0).schedule(), full)
+        with self.assertRaises(ValueError):
+            MAPDParallelEnv(_room_map(), [{"task_name": "t", "start_time": 0, "waypoints": [(5.5, 5.5)]}],
+                            agents=[{"name": "a", "start": (3.5, 3.5)}], config={"observations": "some"})
+
     def test_greedy_under_hold_never_overlaps(self):
         env, policy = self._greedy("hold")              # uncoordinated agents may deadlock, but never touch
         _run(env, policy, seed=0)

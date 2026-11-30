@@ -131,16 +131,22 @@ class KinematicBackend(Backend):
         held = set()
         collision = True
         while collision:
-            collision = False
+            # Every pair of agents (neither delayed nor held) that would end on the same position or swap
+            # positions; found by position lookups instead of checking all pairs (the same set ``hit``).
+            active = [n for n in order if n not in delayed and n not in held]
+            by_end, by_start = {}, {}
+            for n in active:
+                by_end.setdefault(nxt[n], []).append(n)
+                by_start.setdefault(now[n], []).append(n)
             hit = set()
-            for i in range(len(order)):
-                for j in range(i + 1, len(order)):
-                    a, b = order[i], order[j]
-                    if a in delayed or b in delayed or a in held or b in held:
-                        continue
-                    if nxt[a] == nxt[b] or (now[a] == nxt[b] and now[b] == nxt[a]):
-                        collision = True
+            for group in by_end.values():
+                if len(group) > 1:
+                    hit.update(group)
+            for a in active:
+                for b in by_start.get(nxt[a], ()):
+                    if b != a and nxt[b] == now[a]:
                         hit.update((a, b))
+            collision = bool(hit)
             for name in hit:
                 held.add(name)
                 self._stop(name, now, moves, nxt)

@@ -22,7 +22,9 @@ most ``max_speed x dt`` per tick. An episode terminates when the generator's run
 Config (``config`` dict; defaults in ``DEFAULTS``): ``dt``, ``horizon``, ``collision_mode`` (hold | report |
 terminate), ``delay_probability``, ``seed``, ``goal_tolerance`` (how close counts as on a waypoint),
 ``static_check`` (check commanded moves against the map's obstacles: "commands" pose / velocity only,
-"all" paths too, "off"), ``k_tasks`` / ``m_agents`` (observation sizes) and the reward weights
+"all" paths too, "off"), ``k_tasks`` / ``m_agents`` (observation sizes), ``observations`` ("full", or "none"
+for planners that only read ``world()``: every observation is then None and a numeric ``claim`` names no
+task; saves most of a step's time with large fleets) and the reward weights
 ``task_reward``, ``collision_penalty``, ``hold_penalty``, ``step_penalty``. With a ``backend`` given, the
 collision mode and the delays are the backend's (``config["collision_mode"]`` then reports it).
 """
@@ -48,10 +50,11 @@ from path_planning.tasks.task_generator import TaskGenerator
 
 DEFAULTS = {
     "dt": 1.0, "horizon": 2000, "collision_mode": "hold", "delay_probability": 0.0, "seed": 0,
-    "goal_tolerance": 1e-6, "static_check": "commands", "k_tasks": 8, "m_agents": 8,
+    "goal_tolerance": 1e-6, "static_check": "commands", "k_tasks": 8, "m_agents": 8, "observations": "full",
     "task_reward": 1.0, "collision_penalty": 1.0, "hold_penalty": 0.0, "step_penalty": 0.0,
 }
 STATIC_CHECKS = ("commands", "all", "off")
+OBSERVATIONS = ("full", "none")
 
 
 class MAPDParallelEnv(ParallelEnv):
@@ -78,6 +81,8 @@ class MAPDParallelEnv(ParallelEnv):
         self.config = {**DEFAULTS, **cfg}
         if self.config["static_check"] not in STATIC_CHECKS:
             raise ValueError(f"static_check must be one of {STATIC_CHECKS}, got {self.config['static_check']!r}")
+        if self.config["observations"] not in OBSERVATIONS:
+            raise ValueError(f"observations must be one of {OBSERVATIONS}, got {self.config['observations']!r}")
         self.graph_map = graph_map
         generator = tasks if isinstance(tasks, TaskGenerator) else TaskGenerator.from_list(tasks)
         if agents is None and not generator.fleet:
@@ -140,6 +145,7 @@ class MAPDParallelEnv(ParallelEnv):
             self.generator.rng = random.Random(options["task_seed"])
         self.fleet = self._fleet(self.generator)
         self.task_book = TaskBook(self.config["goal_tolerance"])
+        self._observer = observations.ObservationBuilder(self)      # (its task cache is per episode)
         self.follower = PathFollower()
         self.t = 0
         first = self.backend.reset(self.fleet, random.Random(seed))
@@ -160,10 +166,12 @@ class MAPDParallelEnv(ParallelEnv):
         return obs, infos
 
     def _observe(self):
-        out, self.visible = {}, {}
-        unclaimed = self.task_book.unclaimed()
-        for name in self.agents:
-            out[name], self.visible[name] = observations.build(self, name, unclaimed)
+        """Every agent's observation (``observations.ObservationBuilder``; ``observations.build`` is the
+        per-agent definition) and the task names each one sees, which a numeric claim indexes next step."""
+        if self.config["observations"] == "none":
+            self.visible = {}
+            return {name: None for name in self.agents}
+        out, self.visible = self._observer.build_all(self, self.task_book.unclaimed())
         return out
 
     def _budget(self, name) -> float:
