@@ -4,12 +4,13 @@
 
     python scripts/mapf/run_mapd_env.py --tasks config/tasks.yaml --agents config/agents.yaml \\
         [--map path_planning/maps/2d/2d_mapd.yaml] [--policy neural_attf|greedy] \\
-        [--collision-mode hold|report|terminate] [--delay 0.0] [--horizon 2000] [--seed 42] [--gif]
+        [--collision-mode hold|report|terminate] [--delay 0.0] [--horizon 2000] [--seed 42] [--gif] [--render]
 
 The fleet and the task stream come from the tasks file (agent types from the agents file; none: point
 particles), the parking spots from the map's ``non_task_endpoints``. Writes the solution summary to
-``path_planning/maps/2d/mapd_env/solution_<tasks>_<policy>.yaml`` (and a GIF with ``--gif``). For a live
-window, a video of the env's own frames or snapshots, use ``render_mapd_env.py`` (same scenario arguments).
+``path_planning/maps/2d/mapd_env/solution_<tasks>_<policy>.yaml`` (and a GIF with ``--gif``). ``--render`` shows
+the episode in a live window (closing it lets the run finish without drawing). For stepping, a video of the env's
+own frames, snapshots or appearance options, use ``render_mapd_env.py`` (same scenario arguments).
 """
 from __future__ import annotations
 
@@ -71,16 +72,27 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     add_scenario_args(ap)
     ap.add_argument("--gif", action="store_true")
+    ap.add_argument("--render", action="store_true", help="show the episode in a live window")
     ap.add_argument("--out", default="path_planning/maps/2d/mapd_env")
     args = ap.parse_args(argv)
 
     env, policy, obs, infos, road_map = build(args)
+    renderer = None
+    if args.render:
+        from path_planning.envs.mapd import MAPDRenderer
+        renderer = MAPDRenderer(env, "human", fps=env.metadata["render_fps"], on_close="offscreen")
+        renderer.render()
     st = time.perf_counter()
-    total = 0.0
+    total, drawing = 0.0, 0.0
     while env.agents:
         obs, rewards, _, _, infos = env.step(policy.act(obs, infos, env.world()))
         total += sum(rewards.values())
-    extra = {"policy": policy.name, "runtime": time.perf_counter() - st, "return": total,
+        if renderer is not None and renderer.live:
+            t0 = time.perf_counter()
+            renderer.render()
+            drawing += time.perf_counter() - t0
+    extra = {"policy": policy.name, "runtime": time.perf_counter() - st - drawing,     # excludes --render
+             "return": total,
              "map_yaml": args.map, "tasks_yaml": args.tasks, "agents_yaml": args.agents}
     if hasattr(policy, "stats"):
         extra.update(policy.stats())
@@ -98,6 +110,12 @@ def main(argv=None):
         gif = os.path.join(args.out, f"mapd_env_{tag}.gif")
         env.save_animation(gif, road_map=road_map, skip_frames=1, intermediate_frames=1, speed=3)
         print(f"  saved {gif}")
+    if renderer is not None:
+        if renderer.live:                 # keep the last frame up until the window is closed
+            import matplotlib.pyplot as plt
+            plt.ioff()
+            plt.show()
+        renderer.close()
     env.close()
     return summary
 
