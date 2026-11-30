@@ -167,23 +167,23 @@ class MAPDRenderer:
         if self.show_tasks:
             labels = self.show_labels and len(tasks) <= 40
             for task_name, task in tasks.items():
-                wps = np.asarray(task["waypoints"], dtype=float)[:, :2]
+                waypoints = np.asarray(task["waypoints"], dtype=float)[:, :2]
                 k = task["next_wp"]
                 claimer = task["claimed_by"]
                 color = self.colors[claimer] if claimer is not None else "0.55"
                 if k > 0:
-                    self._add(ax.plot(wps[:k + 1, 0], wps[:k + 1, 1], ":", color=color, lw=0.8, alpha=0.35,
+                    self._add(ax.plot(waypoints[:k + 1, 0], waypoints[:k + 1, 1], ":", color=color, lw=0.8, alpha=0.35,
                                       zorder=z["path_2d"]))
-                    self._add(ax.scatter(wps[:k, 0], wps[:k, 1], marker="o", s=18, color=color, alpha=0.3,
+                    self._add(ax.scatter(waypoints[:k, 0], waypoints[:k, 1], marker="o", s=18, color=color, alpha=0.3,
                                          zorder=z["path_2d"]))
-                self._add(ax.plot(wps[k:, 0], wps[k:, 1], "--", color=color, lw=1.0, alpha=0.8,
+                self._add(ax.plot(waypoints[k:, 0], waypoints[k:, 1], "--", color=color, lw=1.0, alpha=0.8,
                                   zorder=z["path_2d"]))
-                self._add(ax.scatter(wps[k + 1:, 0], wps[k + 1:, 1], marker="x", s=28, color=color,
+                self._add(ax.scatter(waypoints[k + 1:, 0], waypoints[k + 1:, 1], marker="x", s=28, color=color,
                                      zorder=z["path_2d"] + 1))
-                self._add(ax.scatter([wps[k, 0]], [wps[k, 1]], marker="o", s=60, color=color,
+                self._add(ax.scatter([waypoints[k, 0]], [waypoints[k, 1]], marker="o", s=60, color=color,
                                      edgecolors="k", linewidths=0.6, zorder=z["path_2d"] + 2))
                 if labels:
-                    self._add(ax.annotate(task_name, wps[k], xytext=(4, 4), textcoords="offset points",
+                    self._add(ax.annotate(task_name, waypoints[k], xytext=(4, 4), textcoords="offset points",
                                           fontsize=6, color=color, zorder=z["robot_text"]))
 
         for name, agent in world["agents"].items():
@@ -204,8 +204,8 @@ class MAPDRenderer:
                                   zorder=z["traj"] + 2))
 
             yaw = yaw_of(agent["heading"])
-            body = agent["body"]
-            outline, inflated = self._footprint(body)
+            agent_body = agent["body"]
+            outline, inflated = self._footprint(agent_body)
             edge, lw = ("red", 2.5) if agent["collided"] else \
                 ("orange", 2.0) if agent["held"] or agent["delayed"] else ("k", 0.8)
             self._add(ax.add_patch(PolygonPatch(_place(outline, p, yaw), closed=True, facecolor=color, alpha=0.85,
@@ -214,7 +214,7 @@ class MAPDRenderer:
                 self._add(ax.add_patch(PolygonPatch(_place(inflated, p, yaw), closed=True, fill=False,
                                                     edgecolor=color, linestyle="--", linewidth=0.8,
                                                     zorder=z["robot_circle"])))
-            length = max(body.reach if body is not None else 0.0, self.point_radius) * 1.2
+            length = max(agent_body.reach if agent_body is not None else 0.0, self.point_radius) * 1.2
             self._add(ax.add_patch(FancyArrow(p[0], p[1], length * math.cos(yaw), length * math.sin(yaw),
                                               width=0.12 * length, head_width=0.4 * length,
                                               head_length=0.35 * length, length_includes_head=True,
@@ -228,30 +228,30 @@ class MAPDRenderer:
                      f"{target if target is not None else '-'}   open {len(tasks)}   "
                      f"collisions {world['n_collisions']}", fontsize=10)
 
-    def _footprint(self, body):
+    def _footprint(self, agent_body):
         """``(body outline, clearance outline or None)`` in the body frame, the shape's orientation applied."""
-        key = body.key if body is not None else None
+        key = agent_body.key if agent_body is not None else None
         if key not in self._footprints:
-            self._footprints[key] = _footprints(body, self.point_radius)
+            self._footprints[key] = _footprints(agent_body, self.point_radius)
         return self._footprints[key]
 
 
-def _footprints(body, point_radius):
+def _footprints(agent_body, point_radius):
     from shapely import Point
     from shapely import affinity
 
     from path_planning.common.world.collision_checking.shapely.shapely_util import (as_footprint,
                                                                                  shape_orientation)
-    if body is None:
+    if agent_body is None:
         return _ring(Point(0.0, 0.0).buffer(point_radius, quad_segs=16)), None
     try:
-        poly = as_footprint(body.shape)
-        turn = shape_orientation(body.shape)
+        poly = as_footprint(agent_body.shape)
+        turn = shape_orientation(agent_body.shape)
         if turn:
             poly = affinity.rotate(poly, turn, origin=(0.0, 0.0), use_radians=True)
     except (ValueError, NotImplementedError, TypeError):      # e.g. a 3D shape: its bounding disc
-        poly = Point(0.0, 0.0).buffer(body.radius, quad_segs=16)
-    inflated = _ring(poly.buffer(body.clearance, quad_segs=16)) if body.clearance > 0 else None
+        poly = Point(0.0, 0.0).buffer(agent_body.radius, quad_segs=16)
+    inflated = _ring(poly.buffer(agent_body.clearance, quad_segs=16)) if agent_body.clearance > 0 else None
     return _ring(poly), inflated
 
 

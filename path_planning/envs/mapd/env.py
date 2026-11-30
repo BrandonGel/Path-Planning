@@ -110,8 +110,8 @@ class MAPDParallelEnv(ParallelEnv):
         self._obs_space = observations.observation_space(self.dim, self.k_tasks, self.m_agents)
         bounds = [tuple(b) for b in graph_map.bounds]
         self._act_space = {name: observations.action_space(self.dim, self.k_tasks,
-                                                           body.max_speed if body else None, bounds)
-                           for name, body in self.bodies.items()}
+                                                           agent_body.max_speed if agent_body else None, bounds)
+                           for name, agent_body in self.bodies.items()}
         self.agents = []
         self._next_seed = self.config["seed"]
 
@@ -139,7 +139,7 @@ class MAPDParallelEnv(ParallelEnv):
         if options.get("task_seed") is not None:
             self.generator.rng = random.Random(options["task_seed"])
         self.fleet = self._fleet(self.generator)
-        self.book = TaskBook(self.config["goal_tolerance"])
+        self.task_book = TaskBook(self.config["goal_tolerance"])
         self.follower = PathFollower()
         self.t = 0
         first = self.backend.reset(self.fleet, random.Random(seed))
@@ -152,7 +152,7 @@ class MAPDParallelEnv(ParallelEnv):
         self.n_collisions = 0
         self.last_collided = set()
         self.times_delayed = {name: 0 for name in self.possible_agents}
-        self.new_tasks = self.book.add(self.generator.release(0), 0)
+        self.new_tasks = self.task_book.add(self.generator.release(0), 0)
         obs = self._observe()
         infos = {name: _info() for name in self.agents}
         if self.render_mode == "human":
@@ -161,14 +161,14 @@ class MAPDParallelEnv(ParallelEnv):
 
     def _observe(self):
         out, self.visible = {}, {}
-        unclaimed = self.book.unclaimed()
+        unclaimed = self.task_book.unclaimed()
         for name in self.agents:
             out[name], self.visible[name] = observations.build(self, name, unclaimed)
         return out
 
     def _budget(self, name) -> float:
-        body = self.bodies[name]
-        return (body.max_speed or 0.0) * self.dt if body is not None else 0.0
+        agent_body = self.bodies[name]
+        return (agent_body.max_speed or 0.0) * self.dt if agent_body is not None else 0.0
 
     def _blocked(self, legs) -> bool:
         return any(self.graph_map.in_collision(a, b) for a, b in zip(legs, legs[1:]) if a != b)
@@ -179,32 +179,43 @@ class MAPDParallelEnv(ParallelEnv):
         actions = actions or {}
         claim_error, consumed_n, segments, blocked = {}, {}, {}, set()
         check = self.config["static_check"]
+
+        # Phase A: actions -> segments. , , then . .
         for name in self.agents:
-            here = self.poses[name]
+            agent_pos = self.poses[name]
+
+            # Per agent: parse the action, apply release / claim (a refused claim
+            # is reported in infos, not raised)
             cmd = parse_action(actions.get(name), self.visible.get(name, []))
             if cmd.release:
-                self.book.release(name)
+                self.task_book.release(name)
             if cmd.claim is not None:
-                claim_error[name] = self.book.claim(name, self.types[name], cmd.claim, self.t)
+                claim_error[name] = self.task_book.claim(name, self.types[name], cmd.claim, self.t)
             elif cmd.error:
                 claim_error[name] = cmd.error
+
+            # Turn the motion command into this tick's Segment: a path
+            # is kept by the follower and peeked (not consumed yet), pose / velocity become one straight move
+            # capped at max_speed x dt, stop clears the kept path, no action keeps following it
             end = None
             if cmd.path is not None:
-                self.follower.set(name, cmd.path, here)
+                self.follower.set(name, cmd.path, agent_pos)
             elif cmd.pose is not None:
-                self.follower.clear(name, here)
-                end = straight_move(here, cmd.pose, self._budget(name))
+                self.follower.clear(name, agent_pos)
+                end = straight_move(agent_pos, cmd.pose, self._budget(name))
             elif cmd.velocity is not None:
-                self.follower.clear(name, here)
+                self.follower.clear(name, agent_pos)
                 v = np.asarray(cmd.velocity, dtype=float)
                 cap = self.bodies[name].max_speed if self.bodies[name] is not None else None
                 if cap and np.linalg.norm(v) > cap:
                     v = v * (cap / np.linalg.norm(v))
-                end = tuple(float(h + c * self.dt) for h, c in zip(here, v))
+                end = tuple(float(h + c * self.dt) for h, c in zip(agent_pos, v))
             elif cmd.stop:
-                self.follower.clear(name, here)
+                self.follower.clear(name, agent_pos)
+
+            # A move into an obstacle (static_check) becomes an empty segment and the agent is flagged blocked 
             if end is not None:
-                if check != "off" and self._blocked([here, end]):
+                if check != "off" and self._blocked([agent_pos, end]):
                     blocked.add(name)
                     segments[name] = Segment()
                 else:
@@ -212,12 +223,15 @@ class MAPDParallelEnv(ParallelEnv):
                 consumed_n[name] = 0
                 continue
             n, pts, fracs = self.follower.peek(name, self._budget(name))
-            if n and check == "all" and self._blocked([here] + pts):
+            if n and check == "all" and self._blocked([agent_pos] + pts):
                 blocked.add(name)
                 n, pts, fracs = 0, [], None
             consumed_n[name] = n
             segments[name] = Segment(pts, fracs, active=len(self.follower.paths[name]) > 1 and name not in blocked)
 
+        # Phase B: move. The backend executes the segments (in "hold" mode it may hold agents to avoid
+        # collisions; with delay_probability it may delay some), and gives the new poses / headings. Only
+        # agents that actually moved use up their peeked path entries; a held agent retries them next tick.
         start = dict(self.poses)
         self.t += 1
         result = self.backend.step(segments, self.t, self.dt)
@@ -231,14 +245,19 @@ class MAPDParallelEnv(ParallelEnv):
         for name in result.delayed:
             self.times_delayed[name] += 1
 
+        # Phase C: task progress. Every point an agent passed this tick (not only where it ended) advances
+        # its claimed task's next waypoint; reaching the last one completes the task. Then this tick's new
+        # tasks are released into the book.
         completed = {}
         for name in self.agents:
             passed = [start[name]] + [entry_pos(e) for e in result.entries.get(name, [])]
-            done = self.book.advance(name, passed, self.t)
+            done = self.task_book.advance(name, passed, self.t)
             if done is not None:
                 completed[name] = done
-        self.new_tasks = self.book.add(self.generator.release(self.t), self.t)
+        self.new_tasks = self.task_book.add(self.generator.release(self.t), self.t)
 
+        # Phase D: collisions and rewards. Per agent: + task_reward for a completed task, - collision_penalty
+        # per agent it collided with, - hold_penalty if held, - step_penalty.
         partners = {name: [] for name in self.agents}
         for a, b in result.collisions:
             partners[a].append(b)
@@ -249,12 +268,16 @@ class MAPDParallelEnv(ParallelEnv):
         cfg = self.config
         rewards = {name: cfg["task_reward"] * (name in completed) - cfg["collision_penalty"] * len(partners[name])
                    - cfg["hold_penalty"] * (name in result.held) - cfg["step_penalty"] for name in self.agents}
-        finished = self.generator.finished(self.book.completed)
+
+        # Phase E: episode end, infos, observations. Terminated when the generator's run is finished or on a
+        # collision in "terminate" mode; truncated at the horizon (never both). An ended episode empties
+        # self.agents (PettingZoo's stop signal).
+        finished = self.generator.finished(self.task_book.completed)
         crashed = cfg["collision_mode"] == "terminate" and bool(result.collisions)
         terminations = {name: finished or crashed for name in self.agents}
         truncations = {name: self.t >= self.horizon and not (finished or crashed) for name in self.agents}
         infos = {name: _info(consumed[name], name in result.held, name in result.delayed, name in blocked,
-                             self.book.claim_of.get(name), claim_error.get(name), completed.get(name),
+                             self.task_book.claim_of.get(name), claim_error.get(name), completed.get(name),
                              partners[name]) for name in self.agents}
         obs = self._observe()
         if self.render_mode == "human":
@@ -270,22 +293,22 @@ class MAPDParallelEnv(ParallelEnv):
         take it, who holds it, release time), the tasks released at this tick (``new_tasks``, as the
         generator made them), the agents delayed last tick (``delayed``, in the order the backend handled
         them), the parking spots and the map."""
-        book = self.book
+        task_book = self.task_book
         return {
             "t": self.t, "dt": self.dt, "graph_map": self.graph_map, "parking": list(self.parking),
             "agents": {name: {"pose": self.poses[name], "heading": self.headings.get(name),
                               "body": self.bodies[name], "type": self.types[name],
-                              "claim": book.claim_of.get(name), "delayed": name in self.last_delayed,
+                              "claim": task_book.claim_of.get(name), "delayed": name in self.last_delayed,
                               "held": name in self.last_held, "collided": name in self.last_collided,
                               "path": self.follower.remaining(name)}
                        for name in self.possible_agents},
-            "tasks": {name: {"waypoints": list(book.tasks[name]["waypoints"]), "next_wp": book.next_wp[name],
-                             "types": book.tasks[name].get("types"), "agent": book.tasks[name].get("agent"),
-                             "claimed_by": book.claimed_by.get(name), "released": book.released_at[name]}
-                      for name in book.open_tasks()},
+            "tasks": {name: {"waypoints": list(task_book.tasks[name]["waypoints"]), "next_wp": task_book.next_wp[name],
+                             "types": task_book.tasks[name].get("types"), "agent": task_book.tasks[name].get("agent"),
+                             "claimed_by": task_book.claimed_by.get(name), "released": task_book.released_at[name]}
+                      for name in task_book.open_tasks()},
             "new_tasks": [dict(task) for task in self.new_tasks],
             "delayed": list(self.delayed_order),
-            "completed": book.completed, "target": self.generator.target, "n_collisions": self.n_collisions,
+            "completed": task_book.completed, "target": self.generator.target, "n_collisions": self.n_collisions,
         }
 
     def trail(self, name, n=None) -> list:
@@ -309,11 +332,11 @@ class MAPDParallelEnv(ParallelEnv):
                                                                    summarize_solution)
         bodies = _bodies_of(self.fleet)
         info = {
-            "success": self.generator.target is None or self.generator.finished(self.book.completed),
-            "steps": self.t, "horizon": self.horizon, "completed_tasks": self.book.completed,
+            "success": self.generator.target is None or self.generator.finished(self.task_book.completed),
+            "steps": self.t, "horizon": self.horizon, "completed_tasks": self.task_book.completed,
             "n_tasks": self.generator.released, "target_tasks": self.generator.target,
-            "completed_tasks_times": dict(self.book.done_at), "times_agent_delayed": dict(self.times_delayed),
-            "collisions_during_run": self.n_collisions, "task_stats": self.book.stats(),
+            "completed_tasks_times": dict(self.task_book.done_at), "times_agent_delayed": dict(self.times_delayed),
+            "collisions_during_run": self.n_collisions, "task_stats": self.task_book.stats(),
             "collision_mode": self.config["collision_mode"], **(extra or {}),
         }
         schedule = self.schedule()

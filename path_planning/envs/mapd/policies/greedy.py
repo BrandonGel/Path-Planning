@@ -22,11 +22,11 @@ class GreedyPolicy:
     def _node(self, p) -> int:
         return int(np.argmin(np.linalg.norm(self.points - np.asarray(p, dtype=float), axis=1)))
 
-    def route(self, here, waypoints) -> list | None:
-        """Roadmap path ``here -> waypoints[0] -> ...`` (the exact waypoints included), None if unreachable."""
-        path, at = [tuple(here)], self._node(here)
-        for wp in waypoints:
-            goal = self._node(wp)
+    def route(self, agent_pos, waypoints) -> list | None:
+        """Roadmap path ``agent_pos -> waypoints[0] -> ...`` (the exact waypoints included), None if unreachable."""
+        path, at = [tuple(agent_pos)], self._node(agent_pos)
+        for waypoint in waypoints:
+            goal = self._node(waypoint)
             try:
                 nodes = nx.shortest_path(self.graph, at, goal, weight="weight")
             except nx.NetworkXNoPath:
@@ -35,8 +35,8 @@ class GreedyPolicy:
                 q = tuple(self.points[k])
                 if q != path[-1]:
                     path.append(q)
-            if tuple(wp) != path[-1]:
-                path.append(tuple(wp))
+            if tuple(waypoint) != path[-1]:
+                path.append(tuple(waypoint))
             at = goal
         return path
 

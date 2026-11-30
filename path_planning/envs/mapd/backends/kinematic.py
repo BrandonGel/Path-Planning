@@ -97,11 +97,11 @@ class KinematicBackend(Backend):
                 result.moved.add(name)
                 fracs = seg.fracs if seg.fracs is not None else self._arc_fracs(now[name], pts)
                 entries, prev = [], now[name]
-                for wp, frac in zip(pts, fracs):
-                    if name in self.heading and wp != prev:
-                        self.heading[name] = _ori_between(prev, wp)
-                    prev = wp
-                    entries.append(_entry((t - 1) + frac, wp, self.heading.get(name)))
+                for waypoint, frac in zip(pts, fracs):
+                    if name in self.heading and waypoint != prev:
+                        self.heading[name] = _ori_between(prev, waypoint)
+                    prev = waypoint
+                    entries.append(_entry((t - 1) + frac, waypoint, self.heading.get(name)))
             else:
                 entries = [_entry(t, nxt[name], self.heading.get(name))]
             result.entries[name] = entries
@@ -113,8 +113,8 @@ class KinematicBackend(Backend):
         return result
 
     @staticmethod
-    def _arc_fracs(here, pts) -> list:
-        legs = [here] + list(pts)
+    def _arc_fracs(agent_pos, pts) -> list:
+        legs = [agent_pos] + list(pts)
         seg = [math.dist(legs[m], legs[m + 1]) for m in range(len(legs) - 1)]
         total = sum(seg)
         fracs, acc = [], 0.0
@@ -171,13 +171,13 @@ class KinematicBackend(Backend):
         d_min = _polyline_point_dist(legs, rest)
         if d_min >= clearance:
             return False
-        mover, body = self.bodies[name], self.bodies[other]
-        if mover is not None and body is not None and not (mover.is_ball and body.is_ball) and self.graph_map is not None:
+        mover, other_body = self.bodies[name], self.bodies[other]
+        if mover is not None and other_body is not None and not (mover.is_ball and other_body.is_ball) and self.graph_map is not None:
             pts = [legs[0]] + [q for p, q in zip(legs, legs[1:]) if tuple(q) != tuple(p)]
             hits = self.graph_map.agent_conflicts(
-                [mover, body], [np.array(pts, dtype=float), np.array([rest], dtype=float)],
+                [mover, other_body], [np.array(pts, dtype=float), np.array([rest], dtype=float)],
                 goal_hold=[0.0, float("inf")],
-                heading=[None, None if body.is_ball else _heading_of(self.heading[other])], first_only=True)
+                heading=[None, None if other_body.is_ball else _heading_of(self.heading[other])], first_only=True)
             if not hits:
                 return False
             if next(iter(hits.values())) > 1e-9:

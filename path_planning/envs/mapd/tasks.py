@@ -48,6 +48,7 @@ class TaskBook:
         return [name for name in self.open if name not in self.claimed_by]
 
     def allowed(self, task_name, agent_name, agent_type) -> bool:
+        """Whether the agent may claim the task (it is open and either unclaimed or claimed by it)."""
         task = self.tasks[task_name]
         if task.get("agent") is not None and task["agent"] != agent_name:
             return False
@@ -91,13 +92,13 @@ class TaskBook:
         task_name = self.claim_of.get(agent_name)
         if task_name is None:
             return None
-        wps = self.tasks[task_name]["waypoints"]
+        waypoints = self.tasks[task_name]["waypoints"]
         k = self.next_wp[task_name]
         for p in points:
-            while k < len(wps) and math.dist(p, wps[k]) <= self.tolerance:
+            while k < len(waypoints) and math.dist(p, waypoints[k]) <= self.tolerance:
                 k += 1
         self.next_wp[task_name] = k
-        if k < len(wps):
+        if k < len(waypoints):
             return None
         self.done_at[task_name] = t
         del self.open[task_name]
@@ -110,9 +111,9 @@ class TaskBook:
         task_name = self.claim_of.get(agent_name)
         if task_name is None:
             return None, 0
-        wps = self.tasks[task_name]["waypoints"]
+        waypoints = self.tasks[task_name]["waypoints"]
         k = self.next_wp[task_name]
-        return wps[k], len(wps) - k
+        return waypoints[k], len(waypoints) - k
 
     def stats(self) -> dict:
         """Per completed task: release, claim and completion times."""

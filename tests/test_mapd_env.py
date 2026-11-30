@@ -60,8 +60,8 @@ class TestAPI(unittest.TestCase):
         _, rewards, _, _, infos = env.step({})
         self.assertEqual(infos["a"]["completed"], "t0")
         self.assertEqual(rewards["a"], 1.0)
-        self.assertEqual(env.book.stats()["t0"]["completed"], 5)
-        self.assertNotIn("a", env.book.claim_of)
+        self.assertEqual(env.task_book.stats()["t0"]["completed"], 5)
+        self.assertNotIn("a", env.task_book.claim_of)
 
     def test_pose_commands_are_capped_by_speed_and_complete_a_task(self):
         env = self._env()
@@ -107,7 +107,7 @@ class TestAPI(unittest.TestCase):
         self.assertEqual(obs["a"]["tasks"][1, -1], 0.0)
         env.step({"a": {"mode": 1, "target": (4.5, 3.5), "velocity": (0.0, 0.0), "claim": 1}})
         self.assertEqual(env.poses["a"], (4.5, 3.5))
-        self.assertEqual(env.book.claim_of["a"], "t0")
+        self.assertEqual(env.task_book.claim_of["a"], "t0")
 
     def test_truncated_at_the_horizon(self):
         env = self._env(horizon=3)
@@ -233,7 +233,7 @@ class TestNeuralATTFThroughTheEnv(unittest.TestCase):
                               config={"dt": dt, "delay_probability": delay, "horizon": 150})
         _run(env, NeuralATTFPolicy(map_, agents, self.PARKING, **kw), seed=3)
         got = env.schedule()
-        self.assertEqual(env.book.completed, len(self.TASKS))
+        self.assertEqual(env.task_book.completed, len(self.TASKS))
         self.assertEqual(planner.get_completed_tasks(), len(self.TASKS))
         for name in ref:
             self.assertEqual(got[name], ref[name][:len(got[name])], name)

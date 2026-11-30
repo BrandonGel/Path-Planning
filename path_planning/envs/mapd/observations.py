@@ -1,6 +1,6 @@
 """Fixed-size observations and the Gymnasium spaces of the MAPD environment.
 
-Per agent (``D`` = 2 or 3, the map's dimension; relative positions are ``other - own``):
+Per agent (``D`` = 2 or 3, the map's dimension; relative positions are ``other - the agent's position``):
 
 - ``self``    (D + 6): position, cos / sin of the yaw, max speed (0: unit moves), reach, held this tick
   (0 / 1), holds a claim (0 / 1);
@@ -52,40 +52,50 @@ def yaw_of(heading) -> float:
 
 
 def build(env, name, unclaimed=None):
-    """``(observation, visible task names)`` of agent ``name``. ``unclaimed``: ``env.book.unclaimed()``,
+    """``(observation, visible task names)`` of agent ``name``. ``unclaimed``: ``env.task_book.unclaimed()``,
     when the caller builds every agent's observation of one tick (it is the same for all)."""
     dim, K, M = env.dim, env.k_tasks, env.m_agents
-    here = np.asarray(env.poses[name], dtype=float)
-    body = env.bodies[name]
+    agent_pos = np.asarray(env.poses[name], dtype=float)
+    agent_body = env.bodies[name]                       # None: a point particle
     yaw = yaw_of(env.headings.get(name))
-    book = env.book
-    own = np.zeros(dim + 6, dtype=np.float32)
-    own[:dim] = here
-    own[dim:dim + 6] = [math.cos(yaw), math.sin(yaw), (body.max_speed or 0.0) if body else 0.0,
-                        body.reach if body else 0.0, float(name in env.last_held),
-                        float(name in book.claim_of)]
+    task_book = env.task_book
 
-    task = np.zeros(dim + 2, dtype=np.float32)
-    wp, left = book.target(name)
-    if wp is not None:
-        task[:dim] = np.asarray(wp) - here
-        task[dim:] = [left, 1.0]
+    # "self": position, cos / sin of the yaw, max speed, reach, held this tick, holds a claim
+    agent_obs = np.zeros(dim + 6, dtype=np.float32)
+    agent_obs[:dim] = agent_pos
+    agent_obs[dim:] = [math.cos(yaw), math.sin(yaw),
+                       (agent_body.max_speed or 0.0) if agent_body else 0.0,
+                       agent_body.reach if agent_body else 0.0,
+                       float(name in env.last_held), float(name in task_book.claim_of)]
 
-    candidates = [n for n in (book.unclaimed() if unclaimed is None else unclaimed) if book.allowed(n, name, env.types[name])]
-    candidates.sort(key=lambda n: math.dist(book.tasks[n]["waypoints"][0], here))
+    # "task": the claimed task's next waypoint (relative), waypoints left (counting it), valid
+    task_obs = np.zeros(dim + 2, dtype=np.float32)
+    waypoint, left = task_book.target(name)
+    if waypoint is not None:
+        task_obs[:dim] = np.asarray(waypoint) - agent_pos
+        task_obs[dim:] = [left, 1.0]
+
+    # "tasks": the K nearest (by first waypoint) unclaimed tasks this agent may take: first and last
+    # waypoint (relative), number of waypoints, ticks since release, valid
+    open_unclaimed = task_book.unclaimed() if unclaimed is None else unclaimed
+    candidates = [n for n in open_unclaimed if task_book.allowed(n, name, env.types[name])]
+    candidates.sort(key=lambda n: math.dist(task_book.tasks[n]["waypoints"][0], agent_pos))
     visible = candidates[:K]
-    tasks = np.zeros((K, 2 * dim + 3), dtype=np.float32)
+    tasks_obs = np.zeros((K, 2 * dim + 3), dtype=np.float32)
     for row, n in enumerate(visible):
-        wps = book.tasks[n]["waypoints"]
-        tasks[row, :dim] = np.asarray(wps[0]) - here
-        tasks[row, dim:2 * dim] = np.asarray(wps[-1]) - here
-        tasks[row, 2 * dim:] = [len(wps), env.t - book.released_at[n], 1.0]
+        waypoints = task_book.tasks[n]["waypoints"]
+        tasks_obs[row, :dim] = np.asarray(waypoints[0]) - agent_pos
+        tasks_obs[row, dim:2 * dim] = np.asarray(waypoints[-1]) - agent_pos
+        tasks_obs[row, 2 * dim:] = [len(waypoints), env.t - task_book.released_at[n], 1.0]
 
-    others = sorted((n for n in env.possible_agents if n != name), key=lambda n: math.dist(env.poses[n], here))[:M]
-    agents = np.zeros((M, dim + 4), dtype=np.float32)
+    # "agents": the M nearest other agents: position (relative), cos / sin of the yaw, reach, valid
+    others = sorted((n for n in env.possible_agents if n != name),
+                    key=lambda n: math.dist(env.poses[n], agent_pos))[:M]
+    other_agents_obs = np.zeros((M, dim + 4), dtype=np.float32)
     for row, n in enumerate(others):
-        b = env.bodies[n]
-        y = yaw_of(env.headings.get(n))
-        agents[row, :dim] = np.asarray(env.poses[n]) - here
-        agents[row, dim:] = [math.cos(y), math.sin(y), b.reach if b else 0.0, 1.0]
-    return {"self": own, "task": task, "tasks": tasks, "agents": agents}, visible
+        other_body = env.bodies[n]
+        other_yaw = yaw_of(env.headings.get(n))
+        other_agents_obs[row, :dim] = np.asarray(env.poses[n]) - agent_pos
+        other_agents_obs[row, dim:] = [math.cos(other_yaw), math.sin(other_yaw),
+                                       other_body.reach if other_body else 0.0, 1.0]
+    return {"self": agent_obs, "task": task_obs, "tasks": tasks_obs, "agents": other_agents_obs}, visible

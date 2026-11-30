@@ -29,8 +29,20 @@ GYM_MODES = ("keep", "pose", "velocity", "stop")
 
 
 class Waypoint(tuple):
-    """A path entry: a position tuple with the positions passed within its tick (``via``) and, when it is
-    time-sampled, their tick fractions (``via_t``)."""
+    """A path entry: a position tuple (the tuple itself is the position the entry ends at) with
+    via   - intermediate positions passed on the way to it, in order (empty: a straight move);
+    via_t - the tick fraction, in (0, 1), at which each ``via`` position is reached (the entry itself is
+            reached at 1.0). None: not time-sampled. Note ``via_t=()`` with no ``via`` IS time-sampled.
+    Cases (see ``advance_plan``):
+    1) pos only: a straight move to it.
+    2) pos and via: a move along the polyline via[0] -> ... -> pos, timed by arc length.
+       In cases 1 and 2 an entry is never split: a tick takes as many whole entries as fit in
+       ``max_speed x dt`` but at least one, so a single entry longer than that is still driven in one tick
+       (no speed: one entry per tick).
+    3) pos, via and via_t: time-sampled; exactly one such entry per tick, at the fractions given,
+       whatever the speed budget.
+    The fractions are of one tick, whatever ``dt`` is (0.5 = half way through the tick).
+    """
 
     def __new__(cls, pos, via=(), via_t=None):
         obj = super().__new__(cls, tuple(float(c) for c in pos))
@@ -134,21 +146,25 @@ class PathFollower:
         self.paths: dict = {}        # name -> [current position, entry, entry, ...]
         self.offset: dict = {}       # name -> 1 when the current position was put in front of the given path
 
-    def set(self, name, path, here) -> None:
+    def set(self, name, path, agent_pos) -> None:
+        """Keep ``path`` as the agent's path. ``agent_pos``: its current position. If the path does not start at
+        ``agent_pos`` (within ``tolerance``), ``agent_pos`` is put in front of it (``offset`` 1)."""
         if not path:
-            self.clear(name, here)
+            self.clear(name, agent_pos)
             return
         path = list(path)
-        if math.dist(path[0], here) <= self.tolerance:
+        if math.dist(path[0], agent_pos) <= self.tolerance:
             self.paths[name], self.offset[name] = path, 0
         else:
-            path.insert(0, Waypoint(here))
+            path.insert(0, Waypoint(agent_pos))
             self.paths[name], self.offset[name] = path, 1
 
-    def clear(self, name, here) -> None:
-        self.paths[name], self.offset[name] = [Waypoint(here)], 0
+    def clear(self, name, agent_pos) -> None:
+        """Drop the agent's kept path: it then only holds ``agent_pos``, the agent's current position (it waits)."""
+        self.paths[name], self.offset[name] = [Waypoint(agent_pos)], 0
 
     def remaining(self, name) -> list:
+        """The agent's kept path without its current position (empty: nothing left to follow)."""
         return self.paths.get(name, [])[1:]
 
     def peek(self, name, budget):
@@ -159,7 +175,8 @@ class PathFollower:
         return advance_plan(planned, budget)
 
     def commit(self, name, n) -> int:
-        """Use up ``n`` entries; returns how many of them were entries of the path as the policy gave it."""
+        """Remove the first ``n`` entries of the agent's kept path (the ones it just drove; called only once
+        the backend moved it). Returns how many of them were entries of the path as the policy gave it."""
         if n <= 0:
             return 0
         self.paths[name] = self.paths[name][n:]
@@ -189,25 +206,32 @@ def advance_plan(planned, budget):
         step = step_points(planned, i)
         legs = [tuple(planned[i])] + step
         seg = sum(math.dist(legs[m], legs[m + 1]) for m in range(len(legs) - 1))
+
+        # A wait (zero-length step) ends the tick: it is taken (one entry) if it comes first, else left for
+        # the next tick.
         if seg == 0.0:
             if not traversed:
                 i += 1
                 traversed.append(tuple(planned[i]))
             break
+
+        # The next entry does not fit in what is left of the budget: stop (but take at least one entry).
         if budget > 0.0 and used + seg > budget and traversed:
             break
+
         used += seg
         i += 1
         traversed.extend(step)
+        # Budget used up, or no speed (budget <= 0): one entry per tick.
         if budget <= 0.0 or used >= budget:
             break
     return i, traversed, None
 
 
-def straight_move(here, target, budget) -> tuple:
-    """The end of a straight move from ``here`` towards ``target`` of at most ``budget`` (<= 0: no cap)."""
-    d = math.dist(here, target)
+def straight_move(agent_pos, target, budget) -> tuple:
+    """The end of a straight move from ``agent_pos`` towards ``target`` of at most ``budget`` (<= 0: no cap)."""
+    d = math.dist(agent_pos, target)
     if budget <= 0.0 or d <= budget:
         return tuple(float(c) for c in target)
     s = budget / d
-    return tuple(float(h + s * (g - h)) for h, g in zip(here, target))
+    return tuple(float(h + s * (g - h)) for h, g in zip(agent_pos, target))
