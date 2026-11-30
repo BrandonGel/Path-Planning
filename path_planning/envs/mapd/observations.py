@@ -44,18 +44,20 @@ def action_space(dim, k_tasks, max_speed, bounds):
                         "claim": spaces.Discrete(k_tasks + 1)})
 
 
-def _yaw(heading) -> float:
+def yaw_of(heading) -> float:
+    """A schedule heading (degrees; ``(yaw, pitch)`` in 3D; None) as the yaw in radians (None: 0)."""
     if heading is None:
         return 0.0
     return math.radians(heading[0] if isinstance(heading, tuple) else heading)
 
 
-def build(env, name):
-    """``(observation, visible task names)`` of agent ``name``."""
+def build(env, name, unclaimed=None):
+    """``(observation, visible task names)`` of agent ``name``. ``unclaimed``: ``env.book.unclaimed()``,
+    when the caller builds every agent's observation of one tick (it is the same for all)."""
     dim, K, M = env.dim, env.k_tasks, env.m_agents
     here = np.asarray(env.poses[name], dtype=float)
     body = env.bodies[name]
-    yaw = _yaw(env.headings.get(name))
+    yaw = yaw_of(env.headings.get(name))
     book = env.book
     own = np.zeros(dim + 6, dtype=np.float32)
     own[:dim] = here
@@ -69,7 +71,7 @@ def build(env, name):
         task[:dim] = np.asarray(wp) - here
         task[dim:] = [left, 1.0]
 
-    candidates = [n for n in book.unclaimed() if book.allowed(n, name, env.types[name])]
+    candidates = [n for n in (book.unclaimed() if unclaimed is None else unclaimed) if book.allowed(n, name, env.types[name])]
     candidates.sort(key=lambda n: math.dist(book.tasks[n]["waypoints"][0], here))
     visible = candidates[:K]
     tasks = np.zeros((K, 2 * dim + 3), dtype=np.float32)
@@ -83,7 +85,7 @@ def build(env, name):
     agents = np.zeros((M, dim + 4), dtype=np.float32)
     for row, n in enumerate(others):
         b = env.bodies[n]
-        y = _yaw(env.headings.get(n))
+        y = yaw_of(env.headings.get(n))
         agents[row, :dim] = np.asarray(env.poses[n]) - here
         agents[row, dim:] = [math.cos(y), math.sin(y), b.reach if b else 0.0, 1.0]
     return {"self": own, "task": task, "tasks": tasks, "agents": agents}, visible

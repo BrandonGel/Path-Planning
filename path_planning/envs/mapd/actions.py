@@ -41,13 +41,22 @@ class Waypoint(tuple):
         return obj
 
 
+def entry_pos(entry) -> tuple:
+    """The position of a schedule entry ``{x, y[, z], ...}``."""
+    return (entry["x"], entry["y"], entry["z"]) if "z" in entry else (entry["x"], entry["y"])
+
+
+def points_of(entry) -> list:
+    """The positions a path entry passes within its tick: its ``via``, then the entry."""
+    return [tuple(v) for v in getattr(entry, "via", ())] + [tuple(entry)]
+
+
 def as_waypoint(entry):
     """A path entry as something with ``via`` / ``via_t`` (entries that already carry them are kept)."""
     if isinstance(entry, dict):
         if "pos" in entry:
             return Waypoint(entry["pos"], entry.get("via", ()), entry.get("via_t"))
-        pos = (entry["x"], entry["y"], entry["z"]) if "z" in entry else (entry["x"], entry["y"])
-        return Waypoint(pos)
+        return Waypoint(entry_pos(entry))
     if hasattr(entry, "via"):
         return entry
     return Waypoint(entry)
@@ -129,10 +138,12 @@ class PathFollower:
         if not path:
             self.clear(name, here)
             return
+        path = list(path)
         if math.dist(path[0], here) <= self.tolerance:
-            self.paths[name], self.offset[name] = list(path), 0
+            self.paths[name], self.offset[name] = path, 0
         else:
-            self.paths[name], self.offset[name] = [Waypoint(here)] + list(path), 1
+            path.insert(0, Waypoint(here))
+            self.paths[name], self.offset[name] = path, 1
 
     def clear(self, name, here) -> None:
         self.paths[name], self.offset[name] = [Waypoint(here)], 0
@@ -159,8 +170,7 @@ class PathFollower:
 
 def step_points(planned, i) -> list:
     """Points visited going from ``planned[i]`` to ``planned[i + 1]``: its ``via``, then the entry."""
-    nxt = planned[i + 1]
-    return [tuple(v) for v in getattr(nxt, "via", ())] + [tuple(nxt)]
+    return points_of(planned[i + 1])
 
 
 def advance_plan(planned, budget):

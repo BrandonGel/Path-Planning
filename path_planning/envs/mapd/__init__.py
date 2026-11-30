@@ -10,11 +10,11 @@ def __getattr__(name):
     if name in ("MAPDParallelEnv", "make_env"):
         from path_planning.envs.mapd import env
         return getattr(env, name)
-    if name in ("MAPDRenderer", "save_frames"):
+    if name in ("MAPDRenderer", "FrameRecorder", "save_frames"):
         from path_planning.envs.mapd import render
         return getattr(render, name)
     raise AttributeError(name)
 
 
-__all__ = ["MAPDParallelEnv", "make_env", "MAPDRenderer", "save_frames", "Backend", "KinematicBackend",
-           "StepResult", "TaskBook"]
+__all__ = ["MAPDParallelEnv", "make_env", "MAPDRenderer", "FrameRecorder", "save_frames", "Backend",
+           "KinematicBackend", "StepResult", "TaskBook"]

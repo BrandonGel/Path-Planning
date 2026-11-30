@@ -23,7 +23,8 @@ Config (``config`` dict; defaults in ``DEFAULTS``): ``dt``, ``horizon``, ``colli
 terminate), ``delay_probability``, ``seed``, ``goal_tolerance`` (how close counts as on a waypoint),
 ``static_check`` (check commanded moves against the map's obstacles: "commands" pose / velocity only,
 "all" paths too, "off"), ``k_tasks`` / ``m_agents`` (observation sizes) and the reward weights
-``task_reward``, ``collision_penalty``, ``hold_penalty``, ``step_penalty``.
+``task_reward``, ``collision_penalty``, ``hold_penalty``, ``step_penalty``. With a ``backend`` given, the
+collision mode and the delays are the backend's (``config["collision_mode"]`` then reports it).
 """
 from __future__ import annotations
 
@@ -39,8 +40,9 @@ except ImportError as e:                                   # pragma: no cover
                       "pip install 'path-planning[marl]' (or pettingzoo gymnasium)") from e
 
 from path_planning.envs.mapd import observations
-from path_planning.envs.mapd.actions import PathFollower, Segment, parse_action, straight_move
+from path_planning.envs.mapd.actions import PathFollower, Segment, entry_pos, parse_action, straight_move
 from path_planning.envs.mapd.backends.kinematic import KinematicBackend
+from path_planning.envs.mapd.render import RENDER_MODES
 from path_planning.envs.mapd.tasks import TaskBook
 from path_planning.tasks.task_generator import TaskGenerator
 
@@ -64,7 +66,7 @@ class MAPDParallelEnv(ParallelEnv):
     - ``backend``: a ``Backend``; default ``KinematicBackend`` with the config's collision mode and delays.
     """
 
-    metadata = {"name": "mapd_v0", "render_modes": ["human", "rgb_array"], "render_fps": 10,
+    metadata = {"name": "mapd_v0", "render_modes": list(RENDER_MODES), "render_fps": 10,
                 "is_parallelizable": True}
 
     def __init__(self, graph_map, tasks, agents=None, parking=None, config=None, backend=None, render_mode=None,
@@ -88,10 +90,13 @@ class MAPDParallelEnv(ParallelEnv):
         self.render_mode = render_mode
         self.render_kwargs = dict(render_kwargs or {})
         self._renderer = None
-        self.backend = backend or KinematicBackend(graph_map, self.config["collision_mode"],
-                                                   self.config["delay_probability"])
-        if self.config["collision_mode"] not in self.backend.collision_modes:
-            raise ValueError(f"this backend supports collision modes {self.backend.collision_modes}")
+        if backend is None:
+            backend = KinematicBackend(graph_map, self.config["collision_mode"], self.config["delay_probability"])
+        elif "collision_mode" in cfg and cfg["collision_mode"] != backend.collision_mode:
+            raise ValueError(f"config collision_mode {cfg['collision_mode']!r} differs from the backend's "
+                             f"{backend.collision_mode!r} (the backend decides it)")
+        self.backend = backend
+        self.config["collision_mode"] = backend.collision_mode
         self.dt = float(self.config["dt"])
         self.horizon = int(self.config["horizon"])
         self.k_tasks, self.m_agents = int(self.config["k_tasks"]), int(self.config["m_agents"])
@@ -144,23 +149,21 @@ class MAPDParallelEnv(ParallelEnv):
             self.follower.clear(name, self.poses[name])
         self.agents = list(self.possible_agents)
         self.last_held, self.last_delayed, self.delayed_order = set(), set(), []
-        self.n_collisions, self.collisions = 0, []
+        self.n_collisions = 0
         self.last_collided = set()
         self.times_delayed = {name: 0 for name in self.possible_agents}
         self.new_tasks = self.book.add(self.generator.release(0), 0)
-        self.done_tasks = []
         obs = self._observe()
-        infos = {name: {"consumed": 0, "held": False, "delayed": False, "blocked": False,
-                        "claim": None, "claim_error": None, "completed": None, "collided_with": []}
-                 for name in self.agents}
+        infos = {name: _info() for name in self.agents}
         if self.render_mode == "human":
             self.render()
         return obs, infos
 
     def _observe(self):
         out, self.visible = {}, {}
+        unclaimed = self.book.unclaimed()
         for name in self.agents:
-            out[name], self.visible[name] = observations.build(self, name)
+            out[name], self.visible[name] = observations.build(self, name, unclaimed)
         return out
 
     def _budget(self, name) -> float:
@@ -205,7 +208,7 @@ class MAPDParallelEnv(ParallelEnv):
                     blocked.add(name)
                     segments[name] = Segment()
                 else:
-                    segments[name] = Segment([end] if end != here else [here], None, True)
+                    segments[name] = Segment([end], None, True)
                 consumed_n[name] = 0
                 continue
             n, pts, fracs = self.follower.peek(name, self._budget(name))
@@ -219,7 +222,7 @@ class MAPDParallelEnv(ParallelEnv):
         self.t += 1
         result = self.backend.step(segments, self.t, self.dt)
         self.poses, self.headings = self.backend.poses(), self.backend.headings()
-        consumed = {name: self.follower.commit(name, consumed_n.get(name, 0)) if name in result.moved else 0
+        consumed = {name: self.follower.commit(name, consumed_n[name]) if name in result.moved else 0
                     for name in self.agents}
         for name, entries in result.entries.items():
             self._schedule[name].extend(entries)
@@ -230,18 +233,16 @@ class MAPDParallelEnv(ParallelEnv):
 
         completed = {}
         for name in self.agents:
-            passed = [start[name]] + [_pos(e) for e in result.entries.get(name, [])]
+            passed = [start[name]] + [entry_pos(e) for e in result.entries.get(name, [])]
             done = self.book.advance(name, passed, self.t)
             if done is not None:
                 completed[name] = done
-                self.done_tasks.append(done)
         self.new_tasks = self.book.add(self.generator.release(self.t), self.t)
 
         partners = {name: [] for name in self.agents}
-        for (a, b), when in result.collisions.items():
+        for a, b in result.collisions:
             partners[a].append(b)
             partners[b].append(a)
-            self.collisions.append({"agents": (a, b), "t": float(when)})
         self.n_collisions += len(result.collisions)
         self.last_collided = {a for pair in result.collisions for a in pair}
 
@@ -252,10 +253,9 @@ class MAPDParallelEnv(ParallelEnv):
         crashed = cfg["collision_mode"] == "terminate" and bool(result.collisions)
         terminations = {name: finished or crashed for name in self.agents}
         truncations = {name: self.t >= self.horizon and not (finished or crashed) for name in self.agents}
-        infos = {name: {"consumed": consumed[name], "held": name in result.held, "delayed": name in result.delayed,
-                        "blocked": name in blocked, "claim": self.book.claim_of.get(name),
-                        "claim_error": claim_error.get(name), "completed": completed.get(name),
-                        "collided_with": partners[name]} for name in self.agents}
+        infos = {name: _info(consumed[name], name in result.held, name in result.delayed, name in blocked,
+                             self.book.claim_of.get(name), claim_error.get(name), completed.get(name),
+                             partners[name]) for name in self.agents}
         obs = self._observe()
         if self.render_mode == "human":
             self.render()
@@ -266,7 +266,7 @@ class MAPDParallelEnv(ParallelEnv):
     # ------------------------------------------------------------------ for planners
     def world(self) -> dict:
         """The full state, for planners: time, every agent (pose, heading, body, type, claim, delayed /
-        held last tick, the rest of its kept path) and every open task (waypoints, next waypoint, who may
+        held / collided last tick, the rest of its kept path) and every open task (waypoints, next waypoint, who may
         take it, who holds it, release time), the tasks released at this tick (``new_tasks``, as the
         generator made them), the agents delayed last tick (``delayed``, in the order the backend handled
         them), the parking spots and the map."""
@@ -276,7 +276,8 @@ class MAPDParallelEnv(ParallelEnv):
             "agents": {name: {"pose": self.poses[name], "heading": self.headings.get(name),
                               "body": self.bodies[name], "type": self.types[name],
                               "claim": book.claim_of.get(name), "delayed": name in self.last_delayed,
-                              "held": name in self.last_held, "path": self.follower.remaining(name)}
+                              "held": name in self.last_held, "collided": name in self.last_collided,
+                              "path": self.follower.remaining(name)}
                        for name in self.possible_agents},
             "tasks": {name: {"waypoints": list(book.tasks[name]["waypoints"]), "next_wp": book.next_wp[name],
                              "types": book.tasks[name].get("types"), "agent": book.tasks[name].get("agent"),
@@ -284,12 +285,17 @@ class MAPDParallelEnv(ParallelEnv):
                       for name in book.open_tasks()},
             "new_tasks": [dict(task) for task in self.new_tasks],
             "delayed": list(self.delayed_order),
-            "completed": book.completed, "target": self.generator.target,
+            "completed": book.completed, "target": self.generator.target, "n_collisions": self.n_collisions,
         }
+
+    def trail(self, name, n=None) -> list:
+        """The last ``n`` positions of agent ``name``'s executed schedule (all with ``n=None``), oldest first."""
+        entries = self._schedule[name] if n is None else self._schedule[name][-n:]
+        return [entry_pos(e) for e in entries]
 
     def state(self) -> np.ndarray:
         """Global state: every agent's position and yaw (radians), in ``possible_agents`` order."""
-        rows = [list(self.poses[n]) + [observations._yaw(self.headings.get(n))] for n in self.possible_agents]
+        rows = [list(self.poses[n]) + [observations.yaw_of(self.headings.get(n))] for n in self.possible_agents]
         return np.asarray(rows, dtype=np.float32).ravel()
 
     def schedule(self) -> dict:
@@ -347,8 +353,11 @@ class MAPDParallelEnv(ParallelEnv):
         self.backend.close()
 
 
-def _pos(entry) -> tuple:
-    return (entry["x"], entry["y"], entry["z"]) if "z" in entry else (entry["x"], entry["y"])
+def _info(consumed=0, held=False, delayed=False, blocked=False, claim=None, claim_error=None, completed=None,
+          collided_with=()) -> dict:
+    """One agent's infos entry."""
+    return {"consumed": consumed, "held": held, "delayed": delayed, "blocked": blocked, "claim": claim,
+            "claim_error": claim_error, "completed": completed, "collided_with": list(collided_with)}
 
 
 def make_env(graph_map, tasks, **kwargs) -> MAPDParallelEnv:

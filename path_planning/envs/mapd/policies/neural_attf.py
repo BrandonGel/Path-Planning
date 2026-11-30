@@ -32,15 +32,13 @@ class NeuralATTFPolicy:
         if world["new_tasks"]:
             self.planner.update_tasks(t, world["new_tasks"])
         positions = {name: agent["pose"] for name, agent in world["agents"].items()}
-        delayed = set()
-        for name in world["delayed"]:
-            delayed.add(name)
+        delayed = set(world["delayed"])       # a set, iterated as Simulation's list(self.delayed_agents)
         t0 = time.time()
         self.planner.time_forward(t + 1, positions, list(delayed))
         self.algo_time += time.time() - t0
         actions = {}
         for name in infos:
-            action = {"path": list(token["agents"][name])}
+            action = {"path": token["agents"][name]}       # parse_action copies it
             entry = token["agents_to_tasks"].get(name)
             if entry and entry.get("task_name") in world["tasks"]:
                 action["claim"] = entry["task_name"]

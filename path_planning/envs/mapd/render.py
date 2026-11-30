@@ -1,5 +1,6 @@
 """Drawing the MAPD environment: ``MAPDRenderer`` keeps one matplotlib figure for a whole episode.
 
+The renderer draws from the env's public state only (``env.world()``, ``env.trail()``, ``env.graph_map``).
 The map, the roadmap and the parking spots are drawn once. Each frame redraws only what changes:
 
 - **agents**: their real footprint (polygon or disc, rotated to the heading, the clearance as a dashed
@@ -13,13 +14,15 @@ The map, the roadmap and the parking spots are drawn once. Each frame redraws on
 
 ``mode="human"`` shows a live window (``env.render()`` is then called by ``reset`` and ``step``);
 ``mode="rgb_array"`` returns ``(H, W, 3)`` uint8 frames. Only x and y are drawn (a 3D map is shown from
-above).
+above). ``FrameRecorder`` streams frames to a .gif / .mp4 as they come; ``save_frames`` writes a list.
 
 ::
 
     env = MAPDParallelEnv(map_, generator, render_mode="human", render_kwargs={"fps": 10})
-    # or, for any env: MAPDRenderer(env, "rgb_array").render() -> image
-    save_frames([env.render() for each step], "run.mp4", fps=10)   # frames -> .gif / .mp4
+    # or, for any env:
+    renderer = MAPDRenderer(env, "rgb_array")
+    with FrameRecorder("run.mp4", fps=10) as video:
+        video.add(renderer.render())          # after each reset / step
 """
 from __future__ import annotations
 
@@ -27,9 +30,11 @@ import math
 
 import numpy as np
 
-from path_planning.envs.mapd import observations
+from path_planning.envs.mapd.actions import points_of
+from path_planning.envs.mapd.observations import yaw_of
 
 RENDER_MODES = ("human", "rgb_array")
+ON_CLOSE = ("reopen", "offscreen")
 
 
 class MAPDRenderer:
@@ -42,14 +47,19 @@ class MAPDRenderer:
       resolution, or 0.25).
     - ``fps``: frames per second of the live window (``human``).
     - ``figsize``: the figure size in inches (default from the map's aspect ratio).
+    - ``on_close``: what ``render`` does once the user closed the live window: ``"reopen"`` a new one, or
+      go ``"offscreen"`` (``mode`` becomes ``"rgb_array"``; frames can still be taken).
     """
 
     def __init__(self, env, mode: str = "rgb_array", roadmap: bool = True, trail: int = 20,
                  show_paths: bool = True, show_tasks: bool = True, show_labels: bool = True,
-                 point_radius: float | None = None, fps: float = 10.0, figsize: tuple | None = None):
+                 point_radius: float | None = None, fps: float = 10.0, figsize: tuple | None = None,
+                 on_close: str = "reopen"):
         if mode not in RENDER_MODES:
             raise ValueError(f"render mode must be one of {RENDER_MODES}, got {mode!r}")
-        self.env, self.mode = env, mode
+        if on_close not in ON_CLOSE:
+            raise ValueError(f"on_close must be one of {ON_CLOSE}, got {on_close!r}")
+        self.env, self.mode, self.on_close = env, mode, on_close
         self.roadmap, self.trail = roadmap, int(trail)
         self.show_paths, self.show_tasks, self.show_labels = show_paths, show_tasks, show_labels
         res = getattr(env.graph_map, "resolution", None)
@@ -61,23 +71,34 @@ class MAPDRenderer:
         self._dynamic = []
 
     # ------------------------------------------------------------------ public
-    def render(self):
-        """Draw the env's current state: an image (``rgb_array``) or the live window (``human``, None)."""
-        if self.vis is None or (self.mode == "human" and not self._window_open()):
+    @property
+    def live(self) -> bool:
+        """Whether the live window is showing (``human`` mode and not closed by the user)."""
+        if self.mode != "human" or self.vis is None:
+            return False
+        import matplotlib.pyplot as plt
+        return plt.fignum_exists(self.vis.fig.number)
+
+    def render(self, frame: bool = False):
+        """Draw the env's current state. Returns the image in ``rgb_array`` mode, or with ``frame=True``
+        (the live window is updated as well); else None."""
+        if self.mode == "human" and self.vis is not None and not self.live:
+            self.close()                                       # the user closed the window
+            if self.on_close == "offscreen":
+                import matplotlib.pyplot as plt
+                self.mode = "rgb_array"
+                plt.ioff()
+        if self.vis is None:
             self._setup()
         self._draw()
+        want = frame or self.mode == "rgb_array"
+        img = self._grab() if want else None
         if self.mode == "human":
             import matplotlib.pyplot as plt
-            self.vis.fig.canvas.draw_idle()
+            if not want:
+                self.vis.fig.canvas.draw_idle()
             plt.pause(1.0 / self.fps if self.fps > 0 else 1e-3)
-            return None
-        return self.frame()
-
-    def frame(self) -> np.ndarray:
-        """The figure as an ``(H, W, 3)`` uint8 image (call ``render`` first)."""
-        canvas = self.vis.fig.canvas
-        canvas.draw()
-        return np.asarray(canvas.buffer_rgba())[..., :3].copy()
+        return img
 
     def close(self) -> None:
         if self.vis is not None:
@@ -86,9 +107,10 @@ class MAPDRenderer:
         self._dynamic = []
 
     # ------------------------------------------------------------------ static layer
-    def _window_open(self) -> bool:
-        import matplotlib.pyplot as plt
-        return plt.fignum_exists(self.vis.fig.number)
+    def _grab(self) -> np.ndarray:
+        canvas = self.vis.fig.canvas
+        canvas.draw()
+        return np.asarray(canvas.buffer_rgba())[..., :3].copy()
 
     def _setup(self) -> None:
         import matplotlib.pyplot as plt
@@ -109,8 +131,9 @@ class MAPDRenderer:
             edges = np.asarray(gm.edges, dtype=int)
             ax.add_collection(LineCollection(pts[edges], colors="#e377c2", linewidths=0.5, alpha=0.3,
                                              zorder=z["road_map"]))
-        if self.env.parking:
-            park = np.asarray(self.env.parking, dtype=float)
+        parking = self.env.world()["parking"]
+        if parking:
+            park = np.asarray(parking, dtype=float)
             ax.scatter(park[:, 0], park[:, 1], marker="s", s=30, facecolors="none", edgecolors="0.4",
                        linewidths=1.0, zorder=z["road_map"] + 1)
         ax.set_xlim(x0, x1)
@@ -127,9 +150,9 @@ class MAPDRenderer:
         self._dynamic = []
 
     # ------------------------------------------------------------------ dynamic layer
-    def _add(self, artist):
-        self._dynamic.append(artist)
-        return artist
+    def _add(self, artists) -> None:
+        """Keep artist(s) (one, or the list ``ax.plot`` returns) for removal at the next frame."""
+        self._dynamic.extend(artists if isinstance(artists, list) else [artists])
 
     def _draw(self) -> None:
         from matplotlib.patches import FancyArrow, Polygon as PolygonPatch
@@ -137,64 +160,61 @@ class MAPDRenderer:
         for artist in self._dynamic:
             artist.remove()
         self._dynamic = []
-        env, ax, z = self.env, self.vis.ax, self.vis.zorder
-        book = env.book
-        collided = env.last_collided
-        schedule = env._schedule
+        ax, z = self.vis.ax, self.vis.zorder
+        world = self.env.world()
+        tasks = world["tasks"]
 
         if self.show_tasks:
-            open_tasks = book.open_tasks()
-            labels = self.show_labels and len(open_tasks) <= 40
-            for task in open_tasks:
-                wps = np.asarray(book.tasks[task]["waypoints"], dtype=float)[:, :2]
-                k = book.next_wp[task]
-                claimer = book.claimed_by.get(task)
+            labels = self.show_labels and len(tasks) <= 40
+            for task_name, task in tasks.items():
+                wps = np.asarray(task["waypoints"], dtype=float)[:, :2]
+                k = task["next_wp"]
+                claimer = task["claimed_by"]
                 color = self.colors[claimer] if claimer is not None else "0.55"
                 if k > 0:
                     self._add(ax.plot(wps[:k + 1, 0], wps[:k + 1, 1], ":", color=color, lw=0.8, alpha=0.35,
-                                      zorder=z["path_2d"])[0])
+                                      zorder=z["path_2d"]))
                     self._add(ax.scatter(wps[:k, 0], wps[:k, 1], marker="o", s=18, color=color, alpha=0.3,
                                          zorder=z["path_2d"]))
                 self._add(ax.plot(wps[k:, 0], wps[k:, 1], "--", color=color, lw=1.0, alpha=0.8,
-                                  zorder=z["path_2d"])[0])
+                                  zorder=z["path_2d"]))
                 self._add(ax.scatter(wps[k + 1:, 0], wps[k + 1:, 1], marker="x", s=28, color=color,
                                      zorder=z["path_2d"] + 1))
                 self._add(ax.scatter([wps[k, 0]], [wps[k, 1]], marker="o", s=60, color=color,
                                      edgecolors="k", linewidths=0.6, zorder=z["path_2d"] + 2))
                 if labels:
-                    self._add(ax.annotate(task, wps[k], xytext=(4, 4), textcoords="offset points",
+                    self._add(ax.annotate(task_name, wps[k], xytext=(4, 4), textcoords="offset points",
                                           fontsize=6, color=color, zorder=z["robot_text"]))
 
-        for name in env.possible_agents:
+        for name, agent in world["agents"].items():
             color = self.colors[name]
-            p = np.asarray(env.poses[name], dtype=float)[:2]
+            p = np.asarray(agent["pose"], dtype=float)[:2]
             if self.trail > 0:
-                past = np.array([[e["x"], e["y"]] for e in schedule[name][-self.trail - 1:]], dtype=float)
+                past = np.asarray(self.env.trail(name, self.trail + 1), dtype=float)
                 if len(past) > 1:
                     self._add(ax.plot(past[:, 0], past[:, 1], color=color, lw=3, alpha=0.25,
-                                      solid_capstyle="round", zorder=z["traj"])[0])
-            if self.show_paths:
-                rest = env.follower.remaining(name)
-                if rest:
-                    pts = np.vstack([p] + [np.asarray(_points_of(w), dtype=float)[:, :2] for w in rest])
-                    self._add(ax.plot(pts[:, 0], pts[:, 1], color=color, lw=1.0, alpha=0.7,
-                                      zorder=z["traj"] + 1)[0])
-            target, _ = book.target(name)
-            if target is not None:
+                                      solid_capstyle="round", zorder=z["traj"]))
+            if self.show_paths and agent["path"]:
+                pts = np.vstack([p] + [np.asarray(points_of(w), dtype=float)[:, :2] for w in agent["path"]])
+                self._add(ax.plot(pts[:, 0], pts[:, 1], color=color, lw=1.0, alpha=0.7, zorder=z["traj"] + 1))
+            claim = tasks.get(agent["claim"]) if agent["claim"] is not None else None
+            if claim is not None:
+                target = claim["waypoints"][claim["next_wp"]]
                 self._add(ax.plot([p[0], target[0]], [p[1], target[1]], ":", color=color, lw=1.0, alpha=0.8,
-                                  zorder=z["traj"] + 2)[0])
+                                  zorder=z["traj"] + 2))
 
-            yaw = observations._yaw(env.headings.get(name))
-            body, inflated = self._footprint(name)
-            edge, lw = ("red", 2.5) if name in collided else \
-                ("orange", 2.0) if name in env.last_held or name in env.last_delayed else ("k", 0.8)
-            self._add(ax.add_patch(PolygonPatch(_place(body, p, yaw), closed=True, facecolor=color, alpha=0.85,
+            yaw = yaw_of(agent["heading"])
+            body = agent["body"]
+            outline, inflated = self._footprint(body)
+            edge, lw = ("red", 2.5) if agent["collided"] else \
+                ("orange", 2.0) if agent["held"] or agent["delayed"] else ("k", 0.8)
+            self._add(ax.add_patch(PolygonPatch(_place(outline, p, yaw), closed=True, facecolor=color, alpha=0.85,
                                                 edgecolor=edge, linewidth=lw, zorder=z["robot_circle"])))
             if inflated is not None:
                 self._add(ax.add_patch(PolygonPatch(_place(inflated, p, yaw), closed=True, fill=False,
                                                     edgecolor=color, linestyle="--", linewidth=0.8,
                                                     zorder=z["robot_circle"])))
-            length = max(self._reach(name), self.point_radius) * 1.2
+            length = max(body.reach if body is not None else 0.0, self.point_radius) * 1.2
             self._add(ax.add_patch(FancyArrow(p[0], p[1], length * math.cos(yaw), length * math.sin(yaw),
                                               width=0.12 * length, head_width=0.4 * length,
                                               head_length=0.35 * length, length_includes_head=True,
@@ -203,19 +223,13 @@ class MAPDRenderer:
                 self._add(ax.annotate(name, p, xytext=(5, -9), textcoords="offset points", fontsize=7,
                                       color="k", zorder=z["robot_text"]))
 
-        target = env.generator.target
-        ax.set_title(f"t = {env.t}  ({env.t * env.dt:g} time units)   tasks {book.completed}/"
-                     f"{target if target is not None else '-'}   open {len(book.open_tasks())}   "
-                     f"collisions {env.n_collisions}", fontsize=10)
+        target = world["target"]
+        ax.set_title(f"t = {world['t']}  ({world['t'] * world['dt']:g} time units)   tasks {world['completed']}/"
+                     f"{target if target is not None else '-'}   open {len(tasks)}   "
+                     f"collisions {world['n_collisions']}", fontsize=10)
 
-    # ------------------------------------------------------------------ bodies
-    def _reach(self, name) -> float:
-        body = self.env.bodies[name]
-        return body.reach if body is not None else self.point_radius
-
-    def _footprint(self, name):
+    def _footprint(self, body):
         """``(body outline, clearance outline or None)`` in the body frame, the shape's orientation applied."""
-        body = self.env.bodies[name]
         key = body.key if body is not None else None
         if key not in self._footprints:
             self._footprints[key] = _footprints(body, self.point_radius)
@@ -251,11 +265,6 @@ def _place(outline, p, yaw) -> np.ndarray:
                             p[1] + s * outline[:, 0] + c * outline[:, 1]])
 
 
-def _points_of(entry) -> list:
-    """The positions a kept-path entry passes: its ``via``, then the entry."""
-    return [tuple(v) for v in getattr(entry, "via", ())] + [tuple(entry)]
-
-
 def _figsize(width, height, longest=9.0) -> tuple:
     if width <= 0 or height <= 0:
         return (longest, longest)
@@ -264,27 +273,53 @@ def _figsize(width, height, longest=9.0) -> tuple:
     return (max(3.0, longest * width / height), longest + 0.6)
 
 
+class FrameRecorder:
+    """Streams ``(H, W, 3)`` frames to a video as they are added: ``.gif`` (pillow) or ``.mp4`` and the like
+    (ffmpeg, written frame by frame, so a long episode is not held in memory). All frames must have the size
+    of the first. Use as a context manager, or call ``close()``."""
+
+    def __init__(self, path: str, fps: float = 10.0):
+        self.path, self.fps = path, float(fps)
+        self.n = 0
+        self._fig = self._image = self._writer = None
+
+    def add(self, frame) -> None:
+        import matplotlib.pyplot as plt
+        from matplotlib import animation
+
+        frame = np.asarray(frame)
+        if self._writer is None:
+            h, w = frame.shape[:2]
+            self._fig = plt.figure(figsize=(w / 100, h / 100), dpi=100)
+            ax = self._fig.add_axes([0, 0, 1, 1])
+            ax.set_axis_off()
+            self._image = ax.imshow(frame)
+            gif = self.path.lower().endswith(".gif")
+            self._writer = animation.PillowWriter(fps=self.fps) if gif else animation.FFMpegWriter(fps=self.fps)
+            self._writer.setup(self._fig, self.path, dpi=100)
+        else:
+            self._image.set_data(frame)
+        self._writer.grab_frame()
+        self.n += 1
+
+    def close(self) -> None:
+        if self._writer is not None:
+            import matplotlib.pyplot as plt
+            self._writer.finish()
+            plt.close(self._fig)
+            self._fig = self._image = self._writer = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
 def save_frames(frames, path: str, fps: float = 10.0) -> None:
     """Write ``rgb_array`` frames as a video: ``.gif`` (pillow) or ``.mp4`` and the like (ffmpeg)."""
-    import matplotlib
-    import matplotlib.pyplot as plt
-    from matplotlib import animation
-
-    frames = [np.asarray(f) for f in frames]
-    if not frames:
+    with FrameRecorder(path, fps) as video:
+        for frame in frames:
+            video.add(frame)
+    if video.n == 0:
         raise ValueError("save_frames: no frames")
-    h, w = frames[0].shape[:2]
-    with matplotlib.rc_context({"figure.dpi": 100}):
-        fig = plt.figure(figsize=(w / 100, h / 100))
-        ax = fig.add_axes([0, 0, 1, 1])
-        ax.set_axis_off()
-        image = ax.imshow(frames[0])
-
-        def update(i):
-            image.set_data(frames[i])
-            return (image,)
-
-        anim = animation.FuncAnimation(fig, update, frames=len(frames), interval=1000.0 / fps, blit=True)
-        writer = "pillow" if path.lower().endswith(".gif") else "ffmpeg"
-        anim.save(path, writer=writer, fps=fps)
-        plt.close(fig)

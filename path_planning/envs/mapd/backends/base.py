@@ -42,6 +42,7 @@ class Backend(ABC):
     and ``yaw`` / ``pitch``)."""
 
     collision_modes = COLLISION_MODES
+    collision_mode = "report"     # the mode this backend runs in (the env follows it); one of collision_modes
 
     @abstractmethod
     def reset(self, agents: list, rng) -> dict:

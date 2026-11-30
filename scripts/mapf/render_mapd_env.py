@@ -19,7 +19,8 @@ with ``MAPDRenderer``: agent footprints and headings, kept paths, trails, open t
     python scripts/mapf/render_mapd_env.py --tasks config/tasks.yaml --agents config/agents.yaml \\
         --no-show --snapshots figs/mapd --at 0 40 100
 
-Closing the live window stops drawing; the episode still runs to the end and the summary is printed.
+Closing the live window stops live drawing; the episode still runs to the end (recording any video or
+snapshots off-screen) and the summary is printed.
 """
 from __future__ import annotations
 
@@ -68,45 +69,39 @@ def main(argv=None):
         matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    from path_planning.envs.mapd import MAPDRenderer, save_frames
+    from path_planning.envs.mapd import FrameRecorder, MAPDRenderer
 
     env, policy, obs, infos, _ = build(args)
     renderer = MAPDRenderer(env, "human" if show else "rgb_array", roadmap=not args.no_roadmap,
                             trail=args.trail, show_paths=not args.no_paths, show_tasks=not args.no_tasks,
                             show_labels=not args.no_labels, fps=args.fps,
-                            figsize=tuple(args.figsize) if args.figsize else None)
+                            figsize=tuple(args.figsize) if args.figsize else None, on_close="offscreen")
+    video = FrameRecorder(args.video, fps=args.fps) if args.video else None
     if args.snapshots:
         os.makedirs(args.snapshots, exist_ok=True)
     at = set(args.at or [])
-    frames, saved = [], 0
+    saved = 0
 
     def in_range(t) -> bool:
         inside = t >= args.start and (args.stop is None or t <= args.stop)
         return inside and (t - args.start) % max(args.every, 1) == 0
 
     def draw(t) -> None:
-        nonlocal show, saved
-        if show and renderer.vis is not None and not plt.fignum_exists(renderer.vis.fig.number):
-            print("window closed: no more live drawing (the episode keeps running)")
-            show = False
-            renderer.close()
-            renderer.mode = "rgb_array"                   # keep recording off-screen
-            plt.ioff()
+        nonlocal saved
         ranged = in_range(t)
-        live, record = show and ranged, bool(args.video) and ranged
+        live = renderer.mode == "human" and ranged
+        record = video is not None and ranged
         snap = bool(args.snapshots) and (t in at if at else ranged)
         if not (live or record or snap):
             return
-        renderer.render()                                 # live: updates the window
-        if live and args.step:
+        img = renderer.render(frame=record or snap)       # live: also updates the window
+        if renderer.mode == "human" and args.step:
             plt.waitforbuttonpress()
-        if record or snap:
-            img = renderer.frame()
-            if record:
-                frames.append(img)
-            if snap:
-                plt.imsave(os.path.join(args.snapshots, f"t{t:05d}.png"), img)
-                saved += 1
+        if record:
+            video.add(img)
+        if snap:
+            plt.imsave(os.path.join(args.snapshots, f"t{t:05d}.png"), img)
+            saved += 1
 
     draw(env.t)
     while env.agents:
@@ -116,12 +111,12 @@ def main(argv=None):
     summary = env.summary({"policy": policy.name})
     print(f"{policy.name}: completed {summary['completed_tasks']}/{summary['target_tasks']} tasks in "
           f"{summary['steps']} ticks | collisions during the run {summary['collisions_during_run']}")
-    if args.video and frames:
-        save_frames(frames, args.video, fps=args.fps)
-        print(f"  saved {args.video} ({len(frames)} frames)")
+    if video is not None:
+        video.close()
+        print(f"  saved {args.video} ({video.n} frames)")
     if args.snapshots:
         print(f"  saved {saved} PNG(s) in {args.snapshots}")
-    if show and not args.no_hold and renderer.vis is not None and plt.fignum_exists(renderer.vis.fig.number):
+    if show and not args.no_hold and renderer.live:
         plt.ioff()
         plt.show()
     renderer.close()

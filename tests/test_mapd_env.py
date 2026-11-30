@@ -143,11 +143,24 @@ class TestAPI(unittest.TestCase):
         self.assertIsNone(MAPDParallelEnv(self.map_, tasks, agents=agents).render())   # no render_mode
         with pytest.raises(ValueError):
             MAPDParallelEnv(self.map_, tasks, agents=agents, render_mode="ansi")
+        world = env.world()
+        self.assertEqual(world["n_collisions"], 0)
+        self.assertEqual(len(env.trail("a")), env.t + 1)
         import tempfile
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "run.gif")
             save_frames(frames, path, fps=5)
             self.assertGreater(os.path.getsize(path), 0)
+
+    def test_the_backend_decides_the_collision_mode(self):
+        from path_planning.envs.mapd import KinematicBackend
+        tasks = [{"task_name": "t0", "start_time": 0, "waypoints": [(5.5, 5.5)]}]
+        agents = [{"name": "a", "start": (3.5, 3.5), "agent": DISC}]
+        env = MAPDParallelEnv(self.map_, tasks, agents=agents, backend=KinematicBackend(self.map_, "report"))
+        self.assertEqual(env.config["collision_mode"], "report")
+        with pytest.raises(ValueError):
+            MAPDParallelEnv(self.map_, tasks, agents=agents, config={"collision_mode": "terminate"},
+                            backend=KinematicBackend(self.map_, "hold"))
 
 
 class TestCollisionModes(unittest.TestCase):
@@ -218,8 +231,7 @@ class TestNeuralATTFThroughTheEnv(unittest.TestCase):
 
         env = MAPDParallelEnv(map_, self.TASKS, agents=agents, parking=self.PARKING,
                               config={"dt": dt, "delay_probability": delay, "horizon": 150})
-        env.reset(seed=3)
-        _run(env, NeuralATTFPolicy(map_, env.fleet, self.PARKING, **kw), seed=3)
+        _run(env, NeuralATTFPolicy(map_, agents, self.PARKING, **kw), seed=3)
         got = env.schedule()
         self.assertEqual(env.book.completed, len(self.TASKS))
         self.assertEqual(planner.get_completed_tasks(), len(self.TASKS))

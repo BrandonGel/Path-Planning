@@ -149,8 +149,9 @@ class KinematicBackend(Backend):
             while changed:
                 changed = False
                 stationary = [n for n in order if all(p == now[n] for p in moves[n])]
+                resting = set(stationary)
                 for name in order:
-                    if name in delayed or name in held or not moves[name] or name in stationary:
+                    if name in delayed or name in held or not moves[name] or name in resting:
                         continue
                     legs = [now[name]] + moves[name]
                     for other in stationary:
@@ -187,11 +188,11 @@ class KinematicBackend(Backend):
         """Bodies that touch during this tick: ``{(a, b): time}`` (names sorted)."""
         if any(b is not None for b in self.bodies.values()):
             from path_planning.utils.checker import check_collision_bodies
-            window = {name: [self.last[name]] + entries[name] for name in order}
-            bodies = {name: b for name, b in self.bodies.items() if b is not None}
-            window = {name: path for name, path in window.items() if name in bodies}
-            if len(window) < 2:
+            bodied = [name for name in order if self.bodies[name] is not None]
+            if len(bodied) < 2:
                 return {}
+            window = {name: [self.last[name]] + entries[name] for name in bodied}
+            bodies = {name: self.bodies[name] for name in bodied}
             return dict(check_collision_bodies(window, bodies, self.graph_map, verbose=False))
         out = {}
         names = sorted(order)

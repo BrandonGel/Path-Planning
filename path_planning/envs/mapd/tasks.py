@@ -21,6 +21,7 @@ class TaskBook:
         self.next_wp: dict = {}        # task name -> index of the next waypoint to reach
         self.done_at: dict = {}        # task name -> completion time
         self.done_by: dict = {}        # task name -> agent name
+        self.open: dict = {}           # open task names (values unused), in release order
 
     # ------------------------------------------------------------------ tasks
     def add(self, tasks, t) -> list:
@@ -35,15 +36,16 @@ class TaskBook:
             self.tasks[name] = task
             self.released_at[name] = t
             self.next_wp[name] = 0
+            self.open[name] = None
             out.append(task)
         return out
 
     def open_tasks(self) -> list:
         """Names of the released tasks that are not done (claimed or not), in release order."""
-        return [name for name in self.tasks if name not in self.done_at]
+        return list(self.open)
 
     def unclaimed(self) -> list:
-        return [name for name in self.open_tasks() if name not in self.claimed_by]
+        return [name for name in self.open if name not in self.claimed_by]
 
     def allowed(self, task_name, agent_name, agent_type) -> bool:
         task = self.tasks[task_name]
@@ -98,6 +100,7 @@ class TaskBook:
         if k < len(wps):
             return None
         self.done_at[task_name] = t
+        del self.open[task_name]
         self.done_by[task_name] = agent_name
         self.release(agent_name)
         return task_name
