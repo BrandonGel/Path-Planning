@@ -2,12 +2,19 @@
 
 ::
 
-    python scripts/mapf/run_mapd_env.py --tasks config/tasks.yaml --agents config/agents.yaml \\
+    python scripts/mapd/run_mapd_env.py --tasks config/tasks.yaml --agents config/agents.yaml \\
         [--map path_planning/maps/2d/2d_mapd.yaml] [--policy neural_attf|greedy] \\
         [--collision-mode hold|report|terminate] [--delay 0.0] [--horizon 2000] [--seed 42] [--gif] [--render]
 
+    # a converted Kiva instance: its own agents, 500 random tasks between its task endpoints
+    python scripts/mapd/run_mapd_env.py --map path_planning/maps/kiva_map/kiva-10-500-5.yaml \\
+        --random-tasks 500 --task-freq 0.5 --no-inflate --horizon 5000
+
 The fleet and the task stream come from the tasks file (agent types from the agents file; none: point
-particles), the parking spots from the map's ``non_task_endpoints``. Writes the solution summary to
+particles), or, without ``--tasks``, from the map file: its ``agents`` (``--agent-type`` with ``--agents`` gives
+them a body) and ``--random-tasks`` pickup -> delivery tasks drawn between its ``map.task_endpoints`` (as
+``convert_map_files.py`` writes them), released ``--task-freq`` per tick. The parking spots are the map's
+``non_task_endpoints``. Writes the solution summary to
 ``path_planning/maps/2d/mapd_env/solution_<tasks>_<policy>.yaml`` (and, with ``--gif``, a GIF of the env's frames:
 each agent's real footprint, rotated to its heading). ``--render`` shows
 the episode in a live window (closing it lets the run finish without drawing). For stepping, a video of the env's
@@ -17,8 +24,11 @@ from __future__ import annotations
 
 import argparse
 import os
+import random
 import sys
 import time
+
+import yaml
 
 _PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 for p in (_PROJECT_ROOT, os.path.dirname(os.path.abspath(__file__))):
@@ -27,6 +37,7 @@ for p in (_PROJECT_ROOT, os.path.dirname(os.path.abspath(__file__))):
 
 from run_neural_attf import DEFAULT_MAP_YAML, _make_map_mapd, _to_native_yaml  # noqa: E402
 
+from path_planning.agent.agent_types import load_agent_types  # noqa: E402
 from path_planning.envs.mapd import MAPDParallelEnv  # noqa: E402
 from path_planning.envs.mapd.policies import GreedyPolicy, NeuralATTFPolicy  # noqa: E402
 from path_planning.tasks import TaskGenerator  # noqa: E402
@@ -35,9 +46,17 @@ from path_planning.utils.util import points_to_roadmap_frame, set_global_seed, w
 
 def add_scenario_args(ap) -> None:
     """The arguments that pick the scenario (map, fleet, tasks, policy, env config)."""
-    ap.add_argument("--tasks", required=True)
-    ap.add_argument("--agents", default=None)
+    ap.add_argument("--tasks", default=None, help="fleet + task stream file (e.g. config/tasks.yaml)")
+    ap.add_argument("--agents", default=None, help="agent types file (e.g. config/agents.yaml); none: point particles")
     ap.add_argument("--map", default=DEFAULT_MAP_YAML)
+    ap.add_argument("--random-tasks", type=int, default=None,
+                    help="without --tasks: the map's agents and this many tasks between its task_endpoints")
+    ap.add_argument("--task-freq", type=float, default=0.5, help="--random-tasks released per tick")
+    ap.add_argument("--agent-type", default=None, help="--random-tasks with --agents: the map agents' type")
+    ap.add_argument("--no-inflate", action="store_true",
+                    help="do not inflate obstacles (point agents; keeps cells beside shelves, e.g. Kiva endpoints, free)")
+    ap.add_argument("--observations", choices=("none", "full"), default="none",
+                    help="per-agent observations (the shipped policies read none; full is slower)")
     ap.add_argument("--policy", choices=("neural_attf", "greedy"), default="neural_attf")
     ap.add_argument("--collision-mode", choices=("hold", "report", "terminate"), default="hold")
     ap.add_argument("--delay", type=float, default=0.0, help="per-tick probability an agent is held")
@@ -46,19 +65,54 @@ def add_scenario_args(ap) -> None:
     ap.add_argument("--continuous", action="store_true", help="continuous roadmap (default: grid)")
 
 
+def make_generator(args) -> TaskGenerator:
+    """The fleet and task stream: ``--tasks`` (and ``--agents``), or the map's agents with ``--random-tasks``."""
+    random_tasks = getattr(args, "random_tasks", None)
+    if args.tasks:
+        if random_tasks:
+            raise SystemExit("give --tasks or --random-tasks, not both")
+        return TaskGenerator.from_yaml(args.tasks, args.agents, seed=args.seed)
+    if not random_tasks:
+        raise SystemExit("give --tasks FILE, or --random-tasks N for a map with task_endpoints and agents")
+    with open(args.map) as f:
+        data = yaml.load(f, Loader=yaml.FullLoader)
+    ends, fleet = data.get("map", {}).get("task_endpoints"), data.get("agents")
+    if not ends or not fleet:
+        raise SystemExit(f"--random-tasks needs map.task_endpoints and agents in {args.map} "
+                         "(convert_map_files.py writes them)")
+    if args.agents and not args.agent_type:
+        raise SystemExit("--random-tasks with --agents needs --agent-type (the map's agents have no type)")
+    rng = random.Random(args.seed)
+    tasks = {f"task{i}": [list(p) for p in rng.sample(ends, 2)] for i in range(random_tasks)}
+    agents = [{"name": a["name"], "start": list(a["start"]), **({"type": args.agent_type} if args.agent_type else {})}
+              for a in fleet]
+    config = {"agents": agents, "tasks": tasks, "mode": "singular", "frequency": args.task_freq,
+              "per_release": 1, "order": "sequential"}
+    return TaskGenerator(config, load_agent_types(args.agents) if args.agents else None, random.Random(args.seed))
+
+
+def scenario_tag(args) -> str:
+    """The output-name stem: the tasks file's name, or the map's with the random task count."""
+    if args.tasks:
+        return os.path.splitext(os.path.basename(args.tasks))[0]
+    return f"{os.path.splitext(os.path.basename(args.map))[0]}_random{args.random_tasks}"
+
+
 def build(args):
     """``(env, policy, obs, infos, road_map)`` for the scenario in ``args`` (``add_scenario_args``), reset."""
     set_global_seed(args.seed)
     discrete = not args.continuous
-    generator = TaskGenerator.from_yaml(args.tasks, args.agents, seed=args.seed)
+    generator = make_generator(args)
     map_, agents, mapd, _, road_map = _make_map_mapd(args.map, discrete, generator.reach(),
-                                                     register_task_endpoints=not discrete, generator=generator)
+                                                     register_task_endpoints=not discrete, generator=generator,
+                                                     inflate=not getattr(args, "no_inflate", False))
     parking = points_to_roadmap_frame(map_, mapd["non_task_endpoints"])
     map_.set_endpoints(pickups=generator.goal_points(), deliveries=[], parking=parking)
 
     env = MAPDParallelEnv(map_, generator, agents=agents, parking=parking,
                           config={"horizon": args.horizon, "collision_mode": args.collision_mode,
-                                  "delay_probability": args.delay, "seed": args.seed})
+                                  "delay_probability": args.delay, "seed": args.seed,
+                                  "observations": getattr(args, "observations", "full")})
     obs, infos = env.reset(seed=args.seed)
     if args.policy == "neural_attf":
         bodied = generator.agent_types is not None
@@ -79,7 +133,7 @@ def main(argv=None):
 
     env, policy, obs, infos, _ = build(args)
     os.makedirs(args.out, exist_ok=True)
-    tag = f"{os.path.splitext(os.path.basename(args.tasks))[0]}_{policy.name}"
+    tag = f"{scenario_tag(args)}_{policy.name}"
     renderer = video = None
     if args.render or args.gif:
         from path_planning.envs.mapd import FrameRecorder, MAPDRenderer
@@ -110,9 +164,12 @@ def main(argv=None):
     if hasattr(policy, "stats"):
         extra.update(policy.stats())
     summary = env.summary(extra)
+    service = [s["completed"] - s["released"] for s in summary["task_stats"].values()]
     print(f"{policy.name}: completed {summary['completed_tasks']}/{summary['target_tasks']} tasks in "
-          f"{summary['steps']} ticks | collisions during the run {summary['collisions_during_run']} | "
-          f"schedule collision {summary['collision']} | return {total:.2f} | {summary['runtime']:.2f}s")
+          f"{summary['steps']} ticks ({summary['completed_tasks'] / max(summary['steps'], 1):.3f} per tick, "
+          f"mean service {sum(service) / max(len(service), 1):.1f} ticks) | collisions during the run "
+          f"{summary['collisions_during_run']} | schedule collision {summary['collision']} | return {total:.2f} | "
+          f"{summary['runtime']:.2f}s")
 
     path = os.path.join(args.out, f"solution_{tag}.yaml")
     write_to_yaml(_to_native_yaml(summary), path)

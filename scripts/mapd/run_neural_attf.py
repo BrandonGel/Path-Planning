@@ -91,7 +91,7 @@ def _map_tag(map_yaml: str) -> str:
 
 def _make_map_mapd(map_yaml: str, use_discrete_space: bool, agent_radius: float,
                    register_task_endpoints: bool = False, roadmap_type: str | None = None,
-                   sweep_backend: str = "auto", generator: TaskGenerator | None = None):
+                   sweep_backend: str = "auto", generator: TaskGenerator | None = None, inflate: bool = True):
     """
     Build the roadmap for a life-long MAPD instance (e.g. ``2d_mapd.yaml``).
 
@@ -115,6 +115,9 @@ def _make_map_mapd(map_yaml: str, use_discrete_space: bool, agent_radius: float,
     ``generator``: a ``TaskGenerator`` whose fleet replaces the file's agents and whose
     task goals are the endpoints to register (``agent_radius`` is then the fleet's
     largest reach).
+
+    ``inflate=False``: no obstacle inflation (point agents on a grid: the grid inflation
+    also blocks the cells beside obstacles, e.g. the task endpoints along Kiva shelves).
     """
     if roadmap_type is None:
         roadmap_type = "grid" if use_discrete_space else "prm"
@@ -126,7 +129,7 @@ def _make_map_mapd(map_yaml: str, use_discrete_space: bool, agent_radius: float,
     # inflation radius < 1.0 marks no cells at all. With the +sqrt(2)/2 buffer this
     # means ``agent_radius`` must be >= ~0.293 for any inflation to appear; a point
     # agent (agent_radius=0 -> radius 0.707) intentionally inflates nothing.
-    map_.inflate_obstacles(radius=agent_radius + np.sqrt(2) / 2)
+    map_.inflate_obstacles(radius=agent_radius + np.sqrt(2) / 2 if inflate else 0.0)
 
     if use_discrete_space:
         map_.set_roadmap_config(sample_num=0, num_neighbors=4.0, min_edge_length=0.0, max_edge_length=1.1)

@@ -33,7 +33,7 @@ for p in (_PROJECT_ROOT, os.path.dirname(os.path.abspath(__file__))):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from run_mapd_env import add_scenario_args, build  # noqa: E402
+from scripts.mapd.run_mapd_env import add_scenario_args, build  # noqa: E402
 
 
 def main(argv=None):

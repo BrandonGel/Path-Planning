@@ -39,7 +39,7 @@ from path_planning.utils.util import (
     read_graph_sampler_from_yaml,
     set_global_seed,
 )
-from run_neural_attf import _make_map_mapd
+from scripts.mapd.run_neural_attf import _make_map_mapd
 
 MAPF_YAML = "path_planning/maps/2d/2d.yaml"
 MAPD_YAML = "path_planning/maps/2d/2d_mapd.yaml"

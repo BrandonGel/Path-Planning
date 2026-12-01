@@ -41,7 +41,7 @@ from path_planning.tasks.random_tasks import (
     gen_mapd_tasks,
 )
 from path_planning.utils.util import points_to_roadmap_frame, set_global_seed
-from run_neural_attf import (_make_map_mapd, _map_tag, _map_yaml_from_argv, _run_tasks, _solve_and_save,
+from scripts.mapd.run_neural_attf import (_make_map_mapd, _map_tag, _map_yaml_from_argv, _run_tasks, _solve_and_save,
                              _task_files_from_argv)
 
 
