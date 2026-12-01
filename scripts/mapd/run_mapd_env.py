@@ -8,7 +8,8 @@
 
 The fleet and the task stream come from the tasks file (agent types from the agents file; none: point
 particles), the parking spots from the map's ``non_task_endpoints``. Writes the solution summary to
-``path_planning/maps/2d/mapd_env/solution_<tasks>_<policy>.yaml`` (and a GIF with ``--gif``). ``--render`` shows
+``path_planning/maps/2d/mapd_env/solution_<tasks>_<policy>.yaml`` (and, with ``--gif``, a GIF of the env's frames:
+each agent's real footprint, rotated to its heading). ``--render`` shows
 the episode in a live window (closing it lets the run finish without drawing). For stepping, a video of the env's
 own frames, snapshots or appearance options, use ``render_mapd_env.py`` (same scenario arguments).
 """
@@ -76,22 +77,34 @@ def main(argv=None):
     ap.add_argument("--out", default="path_planning/maps/2d/mapd_env")
     args = ap.parse_args(argv)
 
-    env, policy, obs, infos, road_map = build(args)
-    renderer = None
-    if args.render:
-        from path_planning.envs.mapd import MAPDRenderer
-        renderer = MAPDRenderer(env, "human", fps=env.metadata["render_fps"], on_close="offscreen")
-        renderer.render()
+    env, policy, obs, infos, _ = build(args)
+    os.makedirs(args.out, exist_ok=True)
+    tag = f"{os.path.splitext(os.path.basename(args.tasks))[0]}_{policy.name}"
+    renderer = video = None
+    if args.render or args.gif:
+        from path_planning.envs.mapd import FrameRecorder, MAPDRenderer
+        renderer = MAPDRenderer(env, "human" if args.render else "rgb_array", fps=env.metadata["render_fps"],
+                                on_close="offscreen")
+        gif = os.path.join(args.out, f"mapd_env_{tag}.gif")
+        video = FrameRecorder(gif, fps=env.metadata["render_fps"]) if args.gif else None
+
+    def draw():
+        if renderer is None or not (renderer.live or video is not None):
+            return 0.0
+        t0 = time.perf_counter()
+        img = renderer.render(frame=video is not None)
+        if video is not None:
+            video.add(img)
+        return time.perf_counter() - t0
+
+    drawing = draw()
     st = time.perf_counter()
-    total, drawing = 0.0, 0.0
+    total = 0.0
     while env.agents:
         obs, rewards, _, _, infos = env.step(policy.act(obs, infos, env.world()))
         total += sum(rewards.values())
-        if renderer is not None and renderer.live:
-            t0 = time.perf_counter()
-            renderer.render()
-            drawing += time.perf_counter() - t0
-    extra = {"policy": policy.name, "runtime": time.perf_counter() - st - drawing,     # excludes --render
+        drawing += draw()
+    extra = {"policy": policy.name, "runtime": time.perf_counter() - st - drawing,     # excludes drawing
              "return": total,
              "map_yaml": args.map, "tasks_yaml": args.tasks, "agents_yaml": args.agents}
     if hasattr(policy, "stats"):
@@ -101,15 +114,12 @@ def main(argv=None):
           f"{summary['steps']} ticks | collisions during the run {summary['collisions_during_run']} | "
           f"schedule collision {summary['collision']} | return {total:.2f} | {summary['runtime']:.2f}s")
 
-    os.makedirs(args.out, exist_ok=True)
-    tag = f"{os.path.splitext(os.path.basename(args.tasks))[0]}_{policy.name}"
     path = os.path.join(args.out, f"solution_{tag}.yaml")
     write_to_yaml(_to_native_yaml(summary), path)
     print(f"  saved {path}")
-    if args.gif:
-        gif = os.path.join(args.out, f"mapd_env_{tag}.gif")
-        env.save_animation(gif, road_map=road_map, skip_frames=1, intermediate_frames=1, speed=3)
-        print(f"  saved {gif}")
+    if video is not None:
+        video.close()
+        print(f"  saved {gif} ({video.n} frames)")
     if renderer is not None:
         if renderer.live:                 # keep the last frame up until the window is closed
             import matplotlib.pyplot as plt
