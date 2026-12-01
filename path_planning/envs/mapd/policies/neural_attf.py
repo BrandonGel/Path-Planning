@@ -35,13 +35,12 @@ class NeuralATTFPolicy:
         if world["new_tasks"]:
             self.planner.update_tasks(t, world["new_tasks"])
         positions = {name: agent["pose"] for name, agent in world["agents"].items()}
-        delayed = set(world["delayed"])       # a set, iterated as Simulation's list(self.delayed_agents)
         # The planner never edits a token path in place, it assigns a new list: a path that is still the
         # same object after time_forward is unchanged, and the env's kept path (cut by the same "consumed"
         # entries as the token's above) already equals it, so it is not sent (nor parsed) again.
         before = {name: token["agents"][name] for name in infos}
         t0 = time.time()
-        self.planner.time_forward(t + 1, positions, list(delayed))
+        self.planner.time_forward(t + 1, positions, list(world["delayed"]))   # in the backend's order
         self.algo_time += time.time() - t0
         actions = {}
         for name in infos:

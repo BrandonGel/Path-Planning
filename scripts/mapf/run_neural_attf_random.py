@@ -35,7 +35,7 @@ for _p in (_PROJECT_ROOT, _SCRIPT_DIR):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from path_planning.multi_agent_planner.decentralized.neural_attf.tasks_generator import (
+from path_planning.tasks.random_tasks import (
     convert_mapd_tasks,
     gen_mapd_tasks,
 )

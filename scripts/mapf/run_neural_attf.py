@@ -36,7 +36,7 @@ import numpy as np
 from path_planning.agent import Agent
 from path_planning.common.visualizer.visualizer_2d import Visualizer2D
 from path_planning.multi_agent_planner.mapf_solver import solve_mapd
-from path_planning.multi_agent_planner.decentralized.neural_attf.tasks_generator import (
+from path_planning.tasks.random_tasks import (
     convert_mapd_tasks,
 )
 from path_planning.tasks import TaskGenerator
@@ -323,7 +323,7 @@ def _solve_and_save(
     ``Agent``, any shape), by default a disc of ``agent_radius`` moving at
     ``velocity`` (0: one time unit per move); ``agent_radius`` 0 and no ``agent``:
     point particles. ``delay_probability`` is the per-step probability that an agent
-    is held in place by ``Simulation``. ``tasks``: a list of tasks or a
+    is held in place by the MAPD environment. ``tasks``: a list of tasks or a
     ``TaskGenerator``; agents that carry their own ``"agent"`` keep it.
     ``time_limit``: wall seconds (None: the horizon only).
     """

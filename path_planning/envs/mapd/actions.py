@@ -138,8 +138,8 @@ def parse_action(action, visible_tasks) -> Command:
 
 
 class PathFollower:
-    """The kept path of every agent and the per-tick walk along it (the motion rule of the Neural-ATTF
-    ``Simulation``, which planners that commit time-sampled paths rely on)."""
+    """The kept path of every agent and the per-tick walk along it (the motion rule planners that commit
+    time-sampled paths, like Neural-ATTF, rely on)."""
 
     def __init__(self, tolerance: float = 1e-9):
         self.tolerance = tolerance

@@ -1,6 +1,6 @@
 """The MAPD multi-agent environment (``path_planning.envs.mapd``): the PettingZoo API, task claims and
 completion, low-level commands, the collision modes, episode ends, and Neural-ATTF driven through the
-environment reproducing ``Simulation`` (the executor ``solve_mapd`` uses) step for step."""
+environment (as ``solve_mapd`` runs it), the env's task bookkeeping agreeing with the planner's."""
 
 import os
 import random
@@ -9,14 +9,10 @@ import unittest
 import numpy as np
 import pytest
 
-pytest.importorskip("pettingzoo")
-
 from path_planning.agent import Agent  # noqa: E402
 from path_planning.common.world.collision_checking.sweep.agent_shape import Rectangle  # noqa: E402
 from path_planning.envs.mapd import MAPDParallelEnv  # noqa: E402
 from path_planning.envs.mapd.policies import GreedyPolicy, NeuralATTFPolicy  # noqa: E402
-from path_planning.multi_agent_planner.decentralized.neural_attf.neural_attf import NeuralATTF  # noqa: E402
-from path_planning.multi_agent_planner.decentralized.neural_attf.simulation import Simulation  # noqa: E402
 from path_planning.tasks import TaskGenerator  # noqa: E402
 from path_planning.utils.checker import check_collision_bodies  # noqa: E402
 from tests.test_neural_attf_shapes import RECT, _room_map  # noqa: E402
@@ -45,6 +41,7 @@ class TestAPI(unittest.TestCase):
         return MAPDParallelEnv(self.map_, tasks, agents=agents, config={"horizon": 40, **config})
 
     def test_parallel_api(self):
+        pytest.importorskip("pettingzoo")
         from pettingzoo.test import parallel_api_test
         parallel_api_test(self._env(), num_cycles=30)
 
@@ -203,9 +200,9 @@ class TestCollisionModes(unittest.TestCase):
 
 
 class TestNeuralATTFThroughTheEnv(unittest.TestCase):
-    """The same instance as ``test_neural_attf_shapes.TestEndToEnd``, once through ``Simulation`` and once
-    through the environment with ``NeuralATTFPolicy``: the executed schedules must be identical (the env
-    finishes one tick earlier: it counts a task done on arrival, the planner at its next tick)."""
+    """The instance of ``test_neural_attf_shapes.TestEndToEnd`` through the environment with
+    ``NeuralATTFPolicy``: every task completes without overlap, and the env and the planner agree on which
+    task finished when (the env counts a task done on arrival, the planner at its next tick)."""
 
     STARTS = [(3.5, 3.5), (17.5, 3.5), (3.5, 11.5), (17.5, 11.5)]
     PARKING = STARTS + [(10.5, 2.5), (10.5, 12.5)]
@@ -220,24 +217,17 @@ class TestNeuralATTFThroughTheEnv(unittest.TestCase):
         map_ = _room_map(max(b.reach for b in bodies))
         agents = [{"name": f"a{i}", "start": s, "agent": bodies[i % len(bodies)]} for i, s in enumerate(self.STARTS)]
         kw = {"heuristic_type": "manhattan", "low_level": low_level, "timestep_duration": dt}
-        planner = NeuralATTF(map_, agents, self.PARKING, **kw)
-        sim = Simulation(tasks=[], agents=agents, delay_probability=delay, rng=random.Random(3), timestep_duration=dt)
-        while planner.get_completed_tasks() < len(self.TASKS) and sim.get_time() < 150:
-            new = [t for t in self.TASKS if t["start_time"] == sim.get_time()]
-            if new:
-                planner.update_tasks(sim.get_time(), new)
-            sim.time_forward(planner)
-        ref = sim.get_actual_paths()
-
         env = MAPDParallelEnv(map_, self.TASKS, agents=agents, parking=self.PARKING,
                               config={"dt": dt, "delay_probability": delay, "horizon": 150})
-        _run(env, NeuralATTFPolicy(map_, agents, self.PARKING, **kw), seed=3)
-        got = env.schedule()
+        policy = NeuralATTFPolicy(map_, agents, self.PARKING, **kw)
+        _run(env, policy, seed=3)
         self.assertEqual(env.task_book.completed, len(self.TASKS))
-        self.assertEqual(planner.get_completed_tasks(), len(self.TASKS))
-        for name in ref:
-            self.assertEqual(got[name], ref[name][:len(got[name])], name)
-            self.assertLessEqual(len(ref[name]) - len(got[name]), 3)
+        # The planner sees a completion at its next tick, which the ended episode no longer runs for the
+        # tasks done on the last one: every task it counted, it counted one tick after the env.
+        planner_times = policy.planner.get_completed_tasks_times()
+        self.assertTrue(planner_times)
+        for task, t in planner_times.items():
+            self.assertEqual(env.task_book.done_at[task], t - 1, task)
         summary = env.summary()
         self.assertFalse(summary["collision"])
         self.assertTrue(summary["success"])

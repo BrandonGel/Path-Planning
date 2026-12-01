@@ -1,5 +1,6 @@
 """
-Random task-stream generator for Neural-ATTF on arbitrary graphs.
+Random one-off task lists on arbitrary graphs (for ``TaskGenerator.from_list`` / ``solve_mapd``,
+or ``NeuralATTF.update_tasks`` directly); ``TaskGenerator`` is the stream made from config files.
 
 Two entry points:
 

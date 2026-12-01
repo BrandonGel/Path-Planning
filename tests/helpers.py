@@ -102,3 +102,17 @@ class ClusteringContract:
         for k, seed in enumerate(planner.seed_indices):
             self.assertEqual(int(planner.cluster_labels[seed]), k)
             self.assertEqual(planner.dist[seed], 0.0)
+
+
+def executor(agents, graph_map=None, delay=0.0, dt=1.0):
+    """The MAPD environment as a bare executor (what ``Simulation`` was): ``env.step({name: {"path": [...]}})``
+    moves agents along given paths, with the hold backstop and the random delays; ``env.schedule()`` is
+    what they executed, ``env.world()["delayed"]`` what a planner is told next tick. Its only task is never
+    released, so an episode runs to the (long) horizon."""
+    from path_planning.envs.mapd.env import MAPDParallelEnv
+    never = [{"task_name": "never", "start_time": 10 ** 9, "waypoints": [tuple(agents[0]["start"])]}]
+    env = MAPDParallelEnv(graph_map, never, agents=agents,
+                          config={"horizon": 10 ** 6, "delay_probability": delay, "dt": dt,
+                                  "observations": "none", "static_check": "off"})
+    env.reset(seed=0)
+    return env

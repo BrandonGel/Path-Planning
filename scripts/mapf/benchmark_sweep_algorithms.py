@@ -28,10 +28,8 @@ for _p in (_PROJECT_ROOT, _SCRIPT_DIR):
 import numpy as np
 
 from path_planning.agent import Agent
-from path_planning.multi_agent_planner.mapf_solver import solve_mapf
-from path_planning.multi_agent_planner.decentralized.neural_attf.neural_attf import NeuralATTF
-from path_planning.multi_agent_planner.decentralized.neural_attf.simulation import Simulation
-from path_planning.multi_agent_planner.decentralized.neural_attf.tasks_generator import (
+from path_planning.multi_agent_planner.mapf_solver import solve_mapd, solve_mapf
+from path_planning.tasks.random_tasks import (
     convert_mapd_tasks,
     gen_mapd_tasks,
 )
@@ -112,20 +110,13 @@ def run_neural_attf(backend: str, agent_radius: float, velocity: float, horizon:
     parking = points_to_roadmap_frame(map_, mapd["non_task_endpoints"])
     if agent_radius > 0:
         agents = [dict(a, agent=Agent.disc(agent_radius, velocity or None)) for a in agents]
-    planner = NeuralATTF(
-        graph_map=map_, agents=agents, non_task_endpoints=parking, a_star_max_iter=4000,
-        alpha=0.001, heuristic_type="euclidean", low_level="sipp",
-    )
-    sim = Simulation(tasks=[], agents=agents, delay_probability=0.0, rng=rng)
-    target = len(tasks)
-    while planner.get_completed_tasks() < target and sim.get_time() < horizon:
-        new = [t for t in tasks if int(t["start_time"]) == sim.get_time()]
-        if new:
-            planner.update_tasks(sim.get_time(), new)
-        sim.time_forward(planner)
+    summary = solve_mapd(map_, agents, tasks, parking, {
+        "heuristic_type": "euclidean", "low_level": "sipp", "horizon": horizon,
+        "neural_attf_options": {"a_star_max_iter": 4000, "alpha": 0.001},
+    }, rng=rng)
     return {
-        "runtime": float(sim.get_algo_time()),
-        "success": planner.get_completed_tasks() == target,
+        "runtime": float(summary["algo_time"]),
+        "success": summary["completed_tasks"] == len(tasks),
         "sweeps": _sweep_query_count(map_),
         "nodes": len(map_.nodes),
     }

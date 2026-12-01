@@ -1,5 +1,5 @@
-"""Exact kinematic execution of the agents' segments: the motion and hold rules of the Neural-ATTF
-``Simulation`` (``multi_agent_planner/decentralized/neural_attf/simulation.py``), without its planner.
+"""Exact kinematic execution of the agents' segments: the motion and hold rules Neural-ATTF is executed
+with (they replace its former ``Simulation``).
 
 Per tick, in a shuffled agent order:
 

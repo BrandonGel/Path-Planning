@@ -236,7 +236,7 @@ def solve_mapd(map_, agents, tasks, non_task_endpoints, mapf_solver_config: dict
     Inputs are in the roadmap frame (see ``util.mapd_agents_to_roadmap_frame`` / ``points_to_roadmap_frame``):
     ``agents`` (``name``, ``start``, optionally ``yaw``, their own ``"agent"`` and ``type``), ``tasks`` and
     the parking spots ``non_task_endpoints``. ``tasks`` is a list of dicts with ``task_name``,
-    ``start_time`` and ``waypoints`` (as ``tasks_generator.convert_mapd_tasks`` makes them), or a
+    ``start_time`` and ``waypoints`` (as ``tasks.random_tasks.convert_mapd_tasks`` makes them), or a
     ``TaskGenerator`` (``path_planning/tasks``), which creates the tasks as the run goes and says when
     it is finished (its ``mode``); the run uses a copy, so the caller's generator is left as it was (the
     tasks created are in the summary's ``tasks_created``). Config keys: the body as for ``solve_mapf``
