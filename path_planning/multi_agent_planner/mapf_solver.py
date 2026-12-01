@@ -9,8 +9,6 @@ from path_planning.multi_agent_planner.centralized.lacam.utility import set_star
 from typing import List, Tuple
 import numpy as np
 import time
-from path_planning.multi_agent_planner.decentralized.neural_attf.neural_attf import NeuralATTF
-from path_planning.multi_agent_planner.decentralized.neural_attf.simulation import Simulation
 from path_planning.utils.checker import _xyz, check_collision, check_collision_bodies
 from path_planning.utils.util import agents_yaml_to_roadmap_frame
 
@@ -232,74 +230,52 @@ def solve_mapf(map_, agents,mapf_solver_config:dict) -> Tuple[dict, float]:
 
 
 def solve_mapd(map_, agents, tasks, non_task_endpoints, mapf_solver_config: dict, rng=None) -> dict:
-    """Life-long MAPD with Neural-ATTF (token passing; SIPP or grid low level) driven by ``Simulation``.
+    """Life-long MAPD with Neural-ATTF (token passing; SIPP or grid low level), executed by the MAPD
+    environment (``path_planning.envs.mapd``: ``MAPDParallelEnv`` with ``NeuralATTFPolicy``).
 
     Inputs are in the roadmap frame (see ``util.mapd_agents_to_roadmap_frame`` / ``points_to_roadmap_frame``):
     ``agents`` (``name``, ``start``, optionally ``yaw``, their own ``"agent"`` and ``type``), ``tasks`` and
     the parking spots ``non_task_endpoints``. ``tasks`` is a list of dicts with ``task_name``,
     ``start_time`` and ``waypoints`` (as ``tasks_generator.convert_mapd_tasks`` makes them), or a
     ``TaskGenerator`` (``path_planning/tasks``), which creates the tasks as the run goes and says when
-    it is finished (its ``mode``). Config keys: the body as for ``solve_mapf`` (``agent`` /
-    ``agent_radius`` / ``agent_velocity`` / ``agent_clearance``), ``low_level`` ("sipp" | "grid"; default
-    "sipp"), ``heuristic_type`` (default "euclidean"), ``horizon`` (ticks, default 2000), ``time_limit``
-    (wall seconds; default none), ``timestep_duration`` (default 1), ``delay_probability`` (default 0),
-    ``seed`` (default 0; or pass ``rng``, a ``random.Random``, for the simulation's delays) and
-    ``neural_attf_options`` (more ``NeuralATTF`` keyword arguments).
+    it is finished (its ``mode``); the run uses a copy, so the caller's generator is left as it was (the
+    tasks created are in the summary's ``tasks_created``). Config keys: the body as for ``solve_mapf``
+    (``agent`` / ``agent_radius`` / ``agent_velocity`` / ``agent_clearance``), ``low_level`` ("sipp" |
+    "grid"; default "sipp"), ``heuristic_type`` (default "euclidean"), ``horizon`` (ticks, default 2000),
+    ``time_limit`` (wall seconds; default none), ``timestep_duration`` (default 1), ``delay_probability``
+    (default 0), ``seed`` (default 0; or pass ``rng``, a ``random.Random``, which then seeds the delays)
+    and ``neural_attf_options`` (more ``NeuralATTF`` keyword arguments).
+
+    A task counts as completed on the tick its agent reaches the last waypoint (the environment's rule).
 
     Returns a summary like ``solve_mapf``'s: ``schedule`` (the executed paths), costs, ``completed_tasks``,
     ``n_tasks`` (tasks created), ``target_tasks`` (how many finish the run; None: endless),
     ``completed_tasks_times``, ``n_replans``, SIPP effort, ``runtime`` (wall) and ``algo_time`` (planner),
     ``success`` (the target reached, or for an endless stream the run got to its horizon or time limit;
-    collision-free) and ``collision`` from the exact check."""
-    import random
-
-    from path_planning.tasks.task_generator import TaskGenerator
-    stream = tasks if isinstance(tasks, TaskGenerator) else TaskGenerator.from_list(tasks)
+    collision-free) and ``collision`` from the exact check, plus the environment's ``task_stats``."""
+    from path_planning.envs.mapd.env import MAPDParallelEnv
+    from path_planning.envs.mapd.policies.neural_attf import NeuralATTFPolicy
 
     agents = with_bodies(list(agents), mapf_solver_config, "neural_attf")
-    bodies = _bodies_of(agents)
     dt = float(mapf_solver_config.get("timestep_duration", 1.0))
     horizon = int(mapf_solver_config.get("horizon", 2000))
     time_limit = mapf_solver_config.get("time_limit") or float("inf")
-    planner = NeuralATTF(
-        map_, agents, non_task_endpoints,
-        heuristic_type=mapf_solver_config.get("heuristic_type", "euclidean"),
-        low_level=mapf_solver_config.get("low_level", "sipp"),
-        timestep_duration=dt,
-        **mapf_solver_config.get("neural_attf_options", {}),
-    )
-    sim = Simulation(tasks=[], agents=agents, delay_probability=float(mapf_solver_config.get("delay_probability", 0.0)),
-                     rng=rng or random.Random(mapf_solver_config.get("seed", 0)), timestep_duration=dt)
+    seed = rng.getrandbits(32) if rng is not None else int(mapf_solver_config.get("seed", 0))
+    env = MAPDParallelEnv(map_, tasks, agents=agents, parking=non_task_endpoints,
+                          config={"dt": dt, "horizon": horizon, "seed": seed, "observations": "none",
+                                  "delay_probability": float(mapf_solver_config.get("delay_probability", 0.0))})
+    policy = NeuralATTFPolicy(map_, agents, non_task_endpoints,
+                              heuristic_type=mapf_solver_config.get("heuristic_type", "euclidean"),
+                              low_level=mapf_solver_config.get("low_level", "sipp"), timestep_duration=dt,
+                              **mapf_solver_config.get("neural_attf_options", {}))
     st = time.perf_counter()
-    while (not stream.finished(planner.get_completed_tasks()) and sim.get_time() < horizon
-           and time.perf_counter() - st < time_limit):
-        new_tasks = stream.release(sim.get_time())
-        if new_tasks:
-            planner.update_tasks(sim.get_time(), new_tasks)
-        sim.time_forward(planner)
-    solution = sim.get_actual_paths()
-    solution_info = {
-        "success": stream.target is None or stream.finished(planner.get_completed_tasks()),
-        "runtime": time.perf_counter() - st,
-        "algo_time": sim.get_algo_time(),
-        "steps": sim.get_time(),
-        "horizon": horizon,
-        "completed_tasks": planner.get_completed_tasks(),
-        "n_tasks": stream.released,
-        "target_tasks": stream.target,
-        "completed_tasks_times": planner.get_completed_tasks_times(),
-        "n_replans": planner.get_n_replans(),
-        "low_level_iterations": planner.get_sipp_iterations(),
-        "low_level_calls": planner.get_sipp_calls(),
-        "times_agent_delayed": dict(sim.times_agent_delayed),
-    }
-    solution_info = check_solution_collision(solution, mapf_solver_config.get("agent_radius") or 0.0,
-                                             solution_info, bodies, map_, require_success=False)
-    if solution_info["collision"]:
-        solution_info["success"] = False
+    obs, infos = env.reset(seed=seed)
+    while env.agents and time.perf_counter() - st < time_limit:
+        obs, _, _, _, infos = env.step(policy.act(obs, infos, env.world()))
+    extra = {**policy.stats(), "runtime": time.perf_counter() - st, "tasks_created": list(env.generator.created)}
     config = {"mapf_solver_name": "neural_attf", "agent_radius": 0.0, "agent_velocity": 0.0, "time_limit": None,
               "max_iterations": None, "heuristic_type": "euclidean", **mapf_solver_config}
-    return summarize_solution(solution, solution_info, config, map_, bodies)
+    return env.summary(extra, config)
 
 
 def computer_solution_cost(solution:dict):

@@ -339,7 +339,7 @@ def _solve_and_save(
         f"(planner: {summary['algo_time']:.2f}s, wall: {summary['runtime']:.2f}s)"
         + (" | COLLISION" if summary["collision"] else "")
     )
-    summary["tasks"] = tasks.created if isinstance(tasks, TaskGenerator) else tasks
+    summary["tasks"] = summary.pop("tasks_created") if isinstance(tasks, TaskGenerator) else tasks
     summary["use_discrete_space"] = use_discrete_space
     if extra_summary:
         summary.update(extra_summary)

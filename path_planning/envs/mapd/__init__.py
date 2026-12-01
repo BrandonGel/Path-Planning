@@ -1,7 +1,7 @@
 """Lifelong MAPD as a multi-agent gym environment (PettingZoo ``ParallelEnv``); see ``env``.
 
-The kinematic backend and the task book need no extra packages; the environment itself needs
-``pettingzoo`` and ``gymnasium`` (the ``marl`` extra)."""
+The environment runs without extra packages (PettingZoo's base class is used when installed); its
+Gymnasium spaces need ``gymnasium`` (the ``marl`` extra)."""
 from path_planning.envs.mapd.backends import Backend, KinematicBackend, StepResult
 from path_planning.envs.mapd.tasks import TaskBook
 

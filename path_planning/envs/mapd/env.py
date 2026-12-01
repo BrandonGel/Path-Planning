@@ -1,5 +1,8 @@
 """``MAPDParallelEnv``: lifelong multi-agent pickup and delivery as a PettingZoo ``ParallelEnv``.
 
+It runs without PettingZoo / Gymnasium too (``solve_mapd`` executes Neural-ATTF through it); only the
+Gymnasium spaces need the ``marl`` extra.
+
 The environment owns the world: the agents' poses (through a ``Backend``), the task stream (a
 ``TaskGenerator``), the task book (claims, progress, completion), collisions, rewards and the executed
 schedule. It knows nothing about the planner: Neural-ATTF, a baseline or a learned policy all act through
@@ -37,9 +40,23 @@ import numpy as np
 
 try:
     from pettingzoo import ParallelEnv
-except ImportError as e:                                   # pragma: no cover
-    raise ImportError("the MAPD environment needs pettingzoo and gymnasium: "
-                      "pip install 'path-planning[marl]' (or pettingzoo gymnasium)") from e
+except ImportError:                                        # pragma: no cover
+    class ParallelEnv:
+        """Stand-in for PettingZoo's base class: without the ``marl`` extra the environment still runs
+        (``reset`` / ``step`` / ``world`` / ``summary``, as ``solve_mapd`` uses it); only the Gymnasium
+        spaces (``observation_space`` / ``action_space``) need ``gymnasium``."""
+
+        @property
+        def num_agents(self) -> int:
+            return len(self.agents)
+
+        @property
+        def max_num_agents(self) -> int:
+            return len(self.possible_agents)
+
+        @property
+        def unwrapped(self):
+            return self
 
 from path_planning.envs.mapd import observations
 from path_planning.envs.mapd.actions import PathFollower, Segment, entry_pos, parse_action, straight_move
@@ -112,19 +129,22 @@ class MAPDParallelEnv(ParallelEnv):
         self.types = {a["name"]: a.get("type") or (a["agent"].type if a.get("agent") is not None else None)
                       for a in fleet}
         self.dim = len(fleet[0]["start"])
-        self._obs_space = observations.observation_space(self.dim, self.k_tasks, self.m_agents)
-        bounds = [tuple(b) for b in graph_map.bounds]
-        self._act_space = {name: observations.action_space(self.dim, self.k_tasks,
-                                                           agent_body.max_speed if agent_body else None, bounds)
-                           for name, agent_body in self.bodies.items()}
+        self._obs_space, self._act_space = None, {}         # built on first use (they need gymnasium)
         self.agents = []
         self._next_seed = self.config["seed"]
 
     # ------------------------------------------------------------------ spaces
     def observation_space(self, agent):
+        if self._obs_space is None:
+            self._obs_space = observations.observation_space(self.dim, self.k_tasks, self.m_agents)
         return self._obs_space
 
     def action_space(self, agent):
+        if agent not in self._act_space:
+            agent_body = self.bodies[agent]
+            self._act_space[agent] = observations.action_space(
+                self.dim, self.k_tasks, agent_body.max_speed if agent_body else None,
+                [tuple(b) for b in self.graph_map.bounds])
         return self._act_space[agent]
 
     # ------------------------------------------------------------------ episode
@@ -262,7 +282,7 @@ class MAPDParallelEnv(ParallelEnv):
             done = self.task_book.advance(name, passed, self.t)
             if done is not None:
                 completed[name] = done
-        self.new_tasks = self.task_book.add(self.generator.release(self.t), self.t)
+        self.new_tasks = self.task_book.add(self.generator.release(self.t), self.t) if self.t < self.horizon else []
 
         # Phase D: collisions and rewards. Per agent: + task_reward for a completed task, - collision_penalty
         # per agent it collided with, - hold_penalty if held, - step_penalty.
@@ -333,9 +353,11 @@ class MAPDParallelEnv(ParallelEnv):
         """The executed paths: agent -> ``[{t, x, y[, z][, yaw[, pitch]]}, ...]`` (``solve_mapd``'s format)."""
         return copy.deepcopy(self._schedule)
 
-    def summary(self, extra: dict | None = None) -> dict:
+    def summary(self, extra: dict | None = None, solver_config: dict | None = None) -> dict:
         """A solution summary with the keys of ``solve_mapd``'s (costs, completed tasks, exact collision
-        check of the whole schedule, ...), plus ``task_stats`` and ``collisions_during_run``."""
+        check of the whole schedule, ...), plus ``task_stats`` and ``collisions_during_run``. ``extra``
+        is merged into the run info (e.g. a policy's ``stats()``); ``solver_config`` overrides the solver
+        fields (``mapf_solver_name``, ``heuristic_type``, ...)."""
         from path_planning.multi_agent_planner.mapf_solver import (_bodies_of, check_solution_collision,
                                                                    summarize_solution)
         bodies = _bodies_of(self.fleet)
@@ -352,7 +374,8 @@ class MAPDParallelEnv(ParallelEnv):
         if info["collision"]:
             info["success"] = False
         config = {"mapf_solver_name": (extra or {}).get("policy", "mapd_env"), "agent_radius": 0.0,
-                  "agent_velocity": 0.0, "time_limit": None, "max_iterations": None, "heuristic_type": None}
+                  "agent_velocity": 0.0, "time_limit": None, "max_iterations": None, "heuristic_type": None,
+                  **(solver_config or {})}
         return summarize_solution(schedule, info, config, self.graph_map, bodies)
 
     # ------------------------------------------------------------------ rendering
