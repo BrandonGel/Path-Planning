@@ -56,6 +56,9 @@ def add_scenario_args(ap) -> None:
     ap.add_argument("--observations", choices=("none", "full"), default="none",
                     help="per-agent observations (the shipped policies read none; full is slower)")
     ap.add_argument("--policy", choices=("neural_attf", "greedy"), default="neural_attf")
+    ap.add_argument("--encoder", default=None,
+                    help="neural_attf, grid: a Neural A* checkpoint (e.g. logs/neural_attf/epoch=49-step=3200.ckpt) "
+                         "whose U-Net guides the low-level A* (Neural STA*); none: plain STA*")
     ap.add_argument("--collision-mode", choices=("hold", "report", "terminate"), default="hold")
     ap.add_argument("--delay", type=float, default=0.0, help="per-tick probability an agent is held")
     ap.add_argument("--horizon", type=int, default=2000)
@@ -113,8 +116,16 @@ def build(args, generator: TaskGenerator | None = None):
     obs, infos = env.reset(seed=args.seed)
     if args.policy == "neural_attf":
         bodied = generator.agent_types is not None
+        guidance = {}
+        if args.encoder:
+            if bodied:
+                raise SystemExit("--encoder guides the grid low level; agents with bodies plan with SIPP")
+            from path_planning.multi_agent_planner.decentralized.neural_attf.encoder import load_encoder
+            from path_planning.multi_agent_planner.decentralized.neural_attf.grid_overlay import GridOverlay
+            encoder, device = load_encoder(args.encoder)
+            guidance = {"encoder": encoder, "device": device, "grid_overlay": GridOverlay(map_)}
         policy = NeuralATTFPolicy(map_, env.fleet, parking, heuristic_type="manhattan" if discrete else "euclidean",
-                                  low_level="sipp" if bodied else "grid")
+                                  low_level="sipp" if bodied else "grid", **guidance)
     else:
         policy = GreedyPolicy(map_)
     return env, policy, obs, infos, road_map

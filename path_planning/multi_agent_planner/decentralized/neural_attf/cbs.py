@@ -40,13 +40,17 @@ class Environment(EnvironmentBase):
         heuristic_type: str = "euclidean",
         cost_map: CostMap = None,
         alpha: float = 0.001,
+        static_blocked: Optional[dict] = None,
     ):
+        """``static_blocked``: a ``{point: bool}`` cache of ``graph_map.in_collision`` shared across
+        environments on the same (unchanged) map; None: ask the map every time."""
         # Initialize point-keyed obstacle bookkeeping BEFORE super().__init__()
         # because the base constructor invokes self.make_agent_dict(), which
         # is overridden here to call self.state_valid() — and state_valid()
         # reads point_obstacles / moving_obstacles / constraints.
         self.point_obstacles = {tuple(o) for o in (obstacles or [])}
-        self.moving_obstacles = moving_obstacles or {}
+        self.moving_obstacles = {} if moving_obstacles is None else moving_obstacles
+        self.static_blocked = static_blocked
         self.cost_map = cost_map
         self.alpha = alpha
         self.ignore_agent_dict = {agent["name"]: False for agent in agents}
@@ -77,7 +81,14 @@ class Environment(EnvironmentBase):
             return False
         if (pt[0], pt[1], state.time) in self.moving_obstacles:
             return False
-        if self.graph_map.in_collision(pt):
+        cache = self.static_blocked
+        if cache is None:
+            blocked = self.graph_map.in_collision(pt)
+        else:
+            blocked = cache.get(pt)
+            if blocked is None:
+                blocked = cache[pt] = bool(self.graph_map.in_collision(pt))
+        if blocked:
             return False
         return VertexConstraint(state.time, state.location) not in self.constraints.vertex_constraints
 

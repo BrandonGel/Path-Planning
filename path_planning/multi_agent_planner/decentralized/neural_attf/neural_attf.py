@@ -117,6 +117,37 @@ def _point_segment_dist(p, a, b) -> float:
     return math.dist(p, [x + s * c for x, c in zip(a, ab)])
 
 
+class _ShiftedMoving:
+    """The grid low level's moving-obstacle lookup for point particles, ``(x, y, k) -> owner``, read
+    ``offset`` steps ahead in a table kept by path index (see ``NeuralATTF._point_moving_table``): what
+    :meth:`NeuralATTF.get_moving_obstacles_agents` returns for ``time_start=offset``, without building it."""
+
+    __slots__ = ("cells", "rests", "offset")
+
+    def __init__(self, cells, rests, offset):
+        self.cells, self.rests, self.offset = cells, rests, int(offset)
+
+    def _owner(self, key):
+        x, y, k = key
+        i = k + self.offset
+        owners = self.cells.get((x, y, i))
+        if owners:
+            return owners[-1]
+        for owner, n in reversed(self.rests.get((x, y, i), ())):
+            if n > self.offset:          # a path no longer than the offset is not moving any more
+                return owner
+        return None
+
+    def __contains__(self, key):
+        return self._owner(key) is not None
+
+    def __getitem__(self, key):
+        owner = self._owner(key)
+        if owner is None:
+            raise KeyError(key)
+        return owner
+
+
 def _via_fracs_from(prev, wp):
     """Tick fractions of ``wp``'s vias: its own ``via_t`` when it carries one, else
     arc-length fractions of the polyline ``prev -> vias -> wp`` (constant speed)."""
@@ -172,6 +203,7 @@ class NeuralATTF:
         self.assigned_tasks = set()
         self.encoder = encoder
         self.grid_overlay = grid_overlay
+        self.encoder_time = 0.0            # wall seconds in the encoder (cost maps), over the run
         self.alpha = alpha
         self.num_goal_wait_steps = num_goal_wait_steps
         self.heuristic_type = heuristic_type
@@ -233,6 +265,11 @@ class NeuralATTF:
         # Cached extent for fallback "idle" cost used in find_closest_agent.
         bounds = np.asarray(graph_map.bounds, dtype=float)
         self._extent = float(np.sum(bounds[:, 1] - bounds[:, 0]))
+
+        # Grid low level, point particles: every committed path by step, kept up to date path by path
+        # (see _point_moving_table), and the map's static collision answers per point.
+        self._mv_cells, self._mv_rests, self._mv_paths = {}, {}, {}
+        self._static_blocked, self._static_key = {}, None
 
         self.token: dict = {}
         self.init_token()
@@ -492,6 +529,57 @@ class NeuralATTF:
                             obstacles[(c[0], c[1], k + 1)] = name
         return obstacles
 
+    def _point_moving_table(self):
+        """``(cells, rests)`` for :class:`_ShiftedMoving` (point particles): ``cells[(x, y, i)]`` lists the
+        agents whose committed path is at ``(x, y)`` at index ``i``, ``rests[(x, y, len(path))]`` the
+        ``(agent, len(path))`` resting there after its path ends (moving paths only, len > 1). Updated
+        for the paths replaced since the last call: committed paths are only ever replaced, never
+        changed in place, so an unchanged path is the same list."""
+        cells, rests, seen = self._mv_cells, self._mv_rests, self._mv_paths
+        paths = self.token["agents"]
+
+        def entries(path):
+            last = path[-1]
+            return ([((float(p[0]), float(p[1]), i)) for i, p in enumerate(path)],
+                    (float(last[0]), float(last[1]), len(path)))
+
+        def drop(name, path):
+            if len(path) > 1:
+                keys, rest = entries(path)
+                for key in keys:
+                    owners = cells[key]
+                    owners.remove(name)
+                    if not owners:
+                        del cells[key]
+                kept = [e for e in rests[rest] if e[0] != name]
+                if kept:
+                    rests[rest] = kept
+                else:
+                    del rests[rest]
+
+        for name in [n for n in seen if n not in paths]:
+            drop(name, seen.pop(name))
+        for name, path in paths.items():
+            old = seen.get(name)
+            if old is path:
+                continue
+            if old is not None:
+                drop(name, old)
+            if len(path) > 1:
+                keys, rest = entries(path)
+                for key in keys:
+                    cells.setdefault(key, []).append(name)
+                rests.setdefault(rest, []).append((name, len(path)))
+            seen[name] = path
+        return cells, rests
+
+    def _static_cache(self) -> dict:
+        """The ``{point: in_collision}`` cache for the grid low level (reset if the map's inflation changes)."""
+        key = (id(self.graph_map), getattr(self.graph_map, "inflation_radius", None))
+        if key != self._static_key:
+            self._static_blocked, self._static_key = {}, key
+        return self._static_blocked
+
     def get_idle_obstacles_agents(self, agents_paths, delayed_agents, planner=None) -> set:
         """The nodes resting (idle, parked or delayed) agents cover, for ``planner``'s body (None: the
         largest)."""
@@ -510,12 +598,8 @@ class NeuralATTF:
     def check_safe_idle(self, agent_pos, agent_name) -> bool:
         # Never idle on (or within the bounding-ball gap of) a pending task waypoint - a resting
         # agent's footprint there would block that task's pickup/delivery.
-        clearance = self._gap(agent_name)
-        ap = np.asarray(agent_pos, dtype=float)
-        for _, task in self.token["tasks"].items():
-            for wp in task:
-                if float(np.linalg.norm(ap - np.asarray(wp, dtype=float))) <= clearance:
-                    return False
+        if self._within(agent_pos, [wp for task in self.token["tasks"].values() for wp in task], self._gap(agent_name)):
+            return False
         if len(self.token["agents"][agent_name]) != 1:
             return False
         if self.token["agents"][agent_name][0] not in self.non_task_endpoints:
@@ -533,16 +617,27 @@ class NeuralATTF:
         """True if ``endpoint`` lies on (or within the largest bounding-ball gap of) any pending or
         assigned task waypoint. Parking there would let the resting agent's footprint occupy a task
         pickup/goal and permanently block that leg, so such endpoints are avoided."""
-        clearance = self._gap()
-        ep = np.asarray(endpoint, dtype=float)
-        for task in self.token["tasks"].values():
-            for wp in task:
-                if float(np.linalg.norm(ep - np.asarray(wp, dtype=float))) <= clearance:
-                    return True
-        for sg in self.get_agents_to_tasks_starts_goals():
-            if float(np.linalg.norm(ep - np.asarray(sg, dtype=float))) <= clearance:
-                return True
-        return False
+        return self._blocks_pending_tasks([endpoint])[0]
+
+    def _blocks_pending_tasks(self, endpoints) -> list:
+        """:meth:`_blocks_pending_task` for each of ``endpoints`` (the waypoints gathered once)."""
+        pts = [wp for task in self.token["tasks"].values() for wp in task]
+        pts += list(self.get_agents_to_tasks_starts_goals())
+        if not pts or not endpoints:
+            return [False] * len(endpoints)
+        from scipy.spatial import KDTree
+
+        tree = KDTree(np.asarray(pts, dtype=float))
+        near = tree.query_ball_point(np.asarray(endpoints, dtype=float), self._gap())
+        return [bool(n) for n in near]
+
+    @staticmethod
+    def _within(point, points, radius) -> bool:
+        """Whether any of ``points`` lies within ``radius`` of ``point``."""
+        if not points:
+            return False
+        d = np.asarray(points, dtype=float) - np.asarray(point, dtype=float)
+        return bool((np.einsum("ij,ij->i", d, d) <= radius * radius).any())
 
     def _active_task_goals(self) -> list:
         """Delivery goals of currently ACTIVE work: the last waypoint of each pending task plus
@@ -585,9 +680,9 @@ class NeuralATTF:
         best_clear_d = float("inf")
         best_fallback = None
         best_fallback_d = float("inf")
-        for endpoint in self.non_task_endpoints:
-            if endpoint in self.token["occupied_non_task_endpoints"]:
-                continue
+        free = [ep for ep in self.non_task_endpoints if ep not in self.token["occupied_non_task_endpoints"]]
+        blocks = dict(zip(free, self._blocks_pending_tasks(free)))
+        for endpoint in free:
             d = self.admissible_heuristic(endpoint, agent_pos)
             if d < best_fallback_d:
                 best_fallback_d = d
@@ -597,7 +692,7 @@ class NeuralATTF:
             if d < best_clear_d:
                 best_clear_d = d
                 best_clear = endpoint
-            if self._blocks_pending_task(endpoint):
+            if blocks[endpoint]:
                 continue
             if d < best_d:
                 best_d = d
@@ -706,7 +801,10 @@ class NeuralATTF:
     def _plan_grid(self, agent_name, start, goal, all_idle_agents, all_delayed_agents, cost_map, offset_steps):
         """The grid low level (time-stepped A* around the other agents' footprints): the path's points, or
         None."""
-        moving = self.get_moving_obstacles_agents(self.token["agents"], offset_steps, agent_name)
+        if self._max_reach <= 0:          # point particles: the shared step table, read at this offset
+            moving = _ShiftedMoving(*self._point_moving_table(), offset_steps)
+        else:
+            moving = self.get_moving_obstacles_agents(self.token["agents"], offset_steps, agent_name)
         idle = self.get_idle_obstacles_agents(all_idle_agents, all_delayed_agents, agent_name)
         agents = [{"name": agent_name, "start": start, "goal": goal}]
         heur = self.heuristic_type if self.heuristic_type in {"manhattan", "euclidean"} else "euclidean"
@@ -722,6 +820,7 @@ class NeuralATTF:
             heuristic_type=heur,
             cost_map=cost_map,
             alpha=self.alpha,
+            static_blocked=self._static_cache(),
         )
         if env.ignore_agent_dict.get(agent_name, False):
             return None
@@ -1385,12 +1484,12 @@ class NeuralATTF:
 
     # ----------------------------------------------- neural cost-map (option)
 
-    def _maybe_compute_cost_maps(self, valid_pairs) -> Optional[List]:
-        """Run the U-Net encoder on a 2-channel image per (agent, task) pair.
+    def _maybe_compute_cost_maps(self, valid_pairs) -> Optional[dict]:
+        """Run the U-Net encoder on a 2-channel image (the maze, and one leg's two end cells) per leg of
+        every (agent, task) pair: ``agent -> waypoint 0 -> waypoint 1 -> ...``.
 
-        Returns a list of point-callable lookups parallel to ``valid_pairs``
-        (two per pair: agent->task_start, task_start->task_goal), or None when
-        the encoder is not configured.
+        Returns ``{agent: [lookup per leg, in order]}`` (point-callable cost maps), or None when the
+        encoder is not configured.
         """
         if self.encoder is None or self.grid_overlay is None or not valid_pairs or torch is None:
             return None
@@ -1398,6 +1497,12 @@ class NeuralATTF:
         overlay = self.grid_overlay
         h, w = overlay.shape
         device = self.device
+        legs = []                                   # (agent, leg start, leg end)
+        for agent_name, _, task, _ in valid_pairs:
+            pts = [self.token["agents"][agent_name][0]] + [tuple(p) for p in task]
+            legs += [(agent_name, pts[i], pts[i + 1]) for i in range(len(pts) - 1)]
+        if not legs:
+            return None
 
         # Start from the static obstacle maze; mask out idle-agent occupied cells.
         maze_np = overlay.maze.copy()
@@ -1406,24 +1511,21 @@ class NeuralATTF:
             maze_np[ci, cj] = 0.0
         maze = torch.tensor(maze_np, device=device).unsqueeze(0).unsqueeze(0).float()
 
-        start_goals = torch.zeros((2 * len(valid_pairs), 1, h, w), device=device)
-        for i, (agent_name, _, closest_task, _) in enumerate(valid_pairs):
-            agent_pt = self.token["agents"][agent_name][0]
-            ci, cj = overlay.point_to_cell(agent_pt)
-            start_goals[2 * i, 0, ci, cj] = 1
-            ci, cj = overlay.point_to_cell(closest_task[0])
-            start_goals[2 * i, 0, ci, cj] = 1
-            ci, cj = overlay.point_to_cell(closest_task[0])
-            start_goals[2 * i + 1, 0, ci, cj] = 1
-            ci, cj = overlay.point_to_cell(closest_task[1])
-            start_goals[2 * i + 1, 0, ci, cj] = 1
+        start_goals = torch.zeros((len(legs), 1, h, w), device=device)
+        for k, (_, a, b) in enumerate(legs):
+            for p in (a, b):
+                ci, cj = overlay.point_to_cell(p)
+                start_goals[k, 0, ci, cj] = 1
 
-        batch = torch.cat([maze.expand(2 * len(valid_pairs), -1, -1, -1), start_goals], dim=1)
-        t0 = time.time()
+        batch = torch.cat([maze.expand(len(legs), -1, -1, -1), start_goals], dim=1)
+        t0 = time.perf_counter()
         with torch.no_grad():
             cost_maps = self.encoder(batch).squeeze(1).detach().cpu().numpy()
-        print(f"Encoder time: {time.time() - t0:.3f}s")
-        return [overlay.make_cost_map_lookup(cost_maps[k]) for k in range(cost_maps.shape[0])]
+        self.encoder_time += time.perf_counter() - t0
+        out = defaultdict(list)
+        for k, (agent_name, _, _) in enumerate(legs):
+            out[agent_name].append(overlay.make_cost_map_lookup(cost_maps[k]))
+        return dict(out)
 
     # -------------------------------------------------------- main step loop
 
@@ -1563,7 +1665,6 @@ class NeuralATTF:
         cost_lookups = self._maybe_compute_cost_maps(valid_pairs)
 
         # 4) plan each assigned pair
-        cost_map_idx = 0
         while len(idle_agents) > 0:
             agent_name, closest_task_name, closest_task, _ = assigned_pairs.popleft()
 
@@ -1576,13 +1677,10 @@ class NeuralATTF:
                 # _plan_task_route). Cost maps are consumed per segment when an
                 # encoder is configured (None otherwise).
                 waypoints = [tuple(p) for p in closest_task]
-                cost_maps = None
-                if cost_lookups is not None:
-                    cost_maps = cost_lookups[cost_map_idx:cost_map_idx + len(waypoints)]
+                cost_maps = cost_lookups.get(agent_name) if cost_lookups is not None else None
                 joined, legs_tried = self._plan_task_route(
                     agent_name, agent_pos, waypoints, all_idle_agents, all_delayed_agents, cost_maps
                 )
-                cost_map_idx += legs_tried
                 if joined is None:
                     if self.low_level == "sipp":
                         self._note_blocked_route(agent_name, agent_pos, waypoints, legs_tried)
@@ -1657,14 +1755,10 @@ class NeuralATTF:
             occupied.discard(tuple(path[-1]))
         for endpoint in occupied:
             self.token["occupied_non_task_endpoints"].discard(endpoint)
-        cands = []
-        for ep in self.non_task_endpoints:
-            ep = tuple(ep)
-            if ep in self.token["occupied_non_task_endpoints"] or ep == tuple(exclude):
-                continue
-            if self._blocks_pending_task(ep):
-                continue
-            cands.append((self.admissible_heuristic(ep, agent_pos), ep))
+        free = [tuple(ep) for ep in self.non_task_endpoints]
+        free = [ep for ep in free if ep not in self.token["occupied_non_task_endpoints"] and ep != tuple(exclude)]
+        cands = [(self.admissible_heuristic(ep, agent_pos), ep)
+                 for ep, blocked in zip(free, self._blocks_pending_tasks(free)) if not blocked]
         cands.sort(key=lambda x: x[0])
         return [c for _, c in cands]
 
@@ -1705,12 +1799,22 @@ class NeuralATTF:
                 cover.append(KDTree(sorted({tuple(c) for o, a, b in segments for c in self._covered_nodes(a, b, o)})))
             return cover[0].query_ball_point(np.asarray(pt, dtype=float), radius)
 
+        # Segments near a point, by their midpoints: a segment within ``r`` of a point has its
+        # midpoint within ``r`` + half its length (the exact test below still decides).
+        from scipy.spatial import KDTree
+
+        mids = np.asarray([[(float(x) + float(y)) / 2.0 for x, y in zip(a, b)] for _, a, b in segments], dtype=float)
+        half = max(math.dist(a, b) for _, a, b in segments) / 2.0
+        seg_tree = KDTree(mids)
+
         for name, path in idle:
             pos = tuple(path[0])
             clearance = self._gap(name)
             # Interfering only if a node within the clearance is covered by ANOTHER agent's step.
             movers = set()
-            for owner, a, b in segments:
+            near = seg_tree.query_ball_point(np.asarray(pos, dtype=float),
+                                             clearance + self._max_reach + slack + half + 1e-9)
+            for owner, a, b in (segments[i] for i in sorted(near)):
                 if owner == name or owner in movers:
                     continue
                 if _point_segment_dist(pos, a, b) > clearance + self._reach(owner) + slack:
