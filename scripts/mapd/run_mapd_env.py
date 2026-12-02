@@ -3,7 +3,7 @@
 ::
 
     python scripts/mapd/run_mapd_env.py --tasks config/tasks.yaml --agents config/agents.yaml \\
-        [--map path_planning/maps/2d/2d_mapd.yaml] [--policy neural_attf|token_passing|greedy] \\
+        [--map path_planning/maps/2d/2d_mapd.yaml] [--policy neural_attf|token_passing|cplp|greedy] \\
         [--collision-mode hold|report|terminate] [--delay 0.0] [--horizon 2000] [--seed 42] [--gif] [--render]
 
     # a converted Kiva instance: its own agents, 500 random tasks between its task endpoints
@@ -40,7 +40,7 @@ from run_neural_attf import DEFAULT_MAP_YAML, _make_map_mapd, _to_native_yaml  #
 
 from path_planning.agent.agent_types import load_agent_types  # noqa: E402
 from path_planning.envs.mapd import MAPDParallelEnv  # noqa: E402
-from path_planning.envs.mapd.policies import GreedyPolicy, NeuralATTFPolicy, TokenPassingPolicy  # noqa: E402
+from path_planning.envs.mapd.policies import CPLPPolicy, GreedyPolicy, NeuralATTFPolicy, TokenPassingPolicy  # noqa: E402
 from path_planning.tasks import TaskGenerator  # noqa: E402
 from path_planning.utils.util import (points_to_roadmap_frame, read_mapd_from_yaml, set_global_seed,  # noqa: E402
                                       write_to_yaml)
@@ -59,7 +59,12 @@ def add_scenario_args(ap) -> None:
                     help="do not inflate obstacles (point agents; keeps cells beside shelves, e.g. Kiva endpoints, free)")
     ap.add_argument("--observations", choices=("none", "full"), default="none",
                     help="per-agent observations (the shipped policies read none; full is slower)")
-    ap.add_argument("--policy", choices=("neural_attf", "token_passing", "greedy"), default="neural_attf")
+    ap.add_argument("--policy", choices=("neural_attf", "token_passing", "cplp", "greedy"), default="neural_attf")
+    cp = ap.add_argument_group("cplp (Combrink et al.'s continuous-time prioritised planner; equal discs)")
+    cp.add_argument("--cplp-radius", type=float, default=None, help="disc radius of point agents (bodies: theirs)")
+    cp.add_argument("--cplp-speed", type=float, default=None, help="speed of point agents (default 1; bodies: theirs)")
+    cp.add_argument("--cplp-delta", type=float, default=None,
+                    help="how far ahead plans start (default max(N^1.5, 100) / 1000, as the original)")
     tp = ap.add_argument_group("token_passing (Lodz97's TP / k-TP / p-TP; point agents, grid)")
     tp.add_argument("--k", type=int, default=0, help="k-TP: paths robust to k delays")
     tp.add_argument("--p-max", type=float, default=1.0, help="p-TP: largest conflict probability allowed")
@@ -151,6 +156,9 @@ def build(args, generator: TaskGenerator | None = None):
         policy = TokenPassingPolicy(map_, env.fleet, parking, k=args.k, p_max=args.p_max, pd=args.pd,
                                     p_iter=args.p_iter, replan_every_k_delays=args.replan_every_k_delays,
                                     task_swaps=args.task_swaps, seed=args.seed)
+    elif args.policy == "cplp":
+        policy = CPLPPolicy(map_, env.fleet, parking, radius=args.cplp_radius, speed=args.cplp_speed,
+                            delta=args.cplp_delta, dt=env.dt, seed=args.seed)
     else:
         policy = GreedyPolicy(map_)
     return env, policy, obs, infos, road_map

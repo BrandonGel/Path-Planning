@@ -15,7 +15,7 @@ from path_planning.utils.util import agents_yaml_to_roadmap_frame
 #: The solvers ``solve_mapf`` runs (``neural_attf`` is a MAPD planner: see ``solve_mapd``).
 MAPF_SOLVERS = ("cbs", "icbs", "ccbs", "sipp", "lacam", "lacam_random")
 #: The lifelong MAPD planners ``solve_mapd`` runs (``mapf_solver_name``; default ``neural_attf``).
-MAPD_SOLVERS = ("neural_attf", "token_passing")
+MAPD_SOLVERS = ("neural_attf", "token_passing", "cplp")
 #: Solvers that take ``Agent`` bodies from the agent dicts.
 BODY_SOLVERS = ("cbs", "icbs", "ccbs", "sipp", "neural_attf")
 #: Solvers restricted to point particles (agent_radius 0, no ``"agent"``): LaCAM.
@@ -236,7 +236,9 @@ def solve_mapd(map_, agents, tasks, non_task_endpoints, mapf_solver_config: dict
     with ``mapf_solver_name`` (see ``MAPD_SOLVERS``): ``"neural_attf"`` (default; ``NeuralATTFPolicy``,
     token passing with a SIPP or grid low level) or ``"token_passing"`` (``TokenPassingPolicy``: Lodz97's
     TP / k-TP / p-TP, and TPTS with ``task_swaps``; point agents on a grid; ``token_passing_options`` = its
-    ``k``, ``p_max``, ``pd``, ``p_iter``, ``task_swaps``, ``replan_every_k_delays``, ...).
+    ``k``, ``p_max``, ``pd``, ``p_iter``, ``task_swaps``, ``replan_every_k_delays``, ...) or ``"cplp"``
+    (``CPLPPolicy``: Combrink et al.'s continuous-time prioritised planner for equal discs; ``cplp_options`` =
+    its ``radius`` (point agents), ``speed``, ``delta``, ``ccbs_time_limit``, ``clearance_margin``).
 
     Inputs are in the roadmap frame (see ``util.mapd_agents_to_roadmap_frame`` / ``points_to_roadmap_frame``):
     ``agents`` (``name``, ``start``, optionally ``yaw``, their own ``"agent"`` and ``type``), ``tasks`` and
@@ -262,6 +264,7 @@ def solve_mapd(map_, agents, tasks, non_task_endpoints, mapf_solver_config: dict
     collision-free) and ``collision`` from the exact check, plus the environment's ``task_stats``."""
     from path_planning.envs.mapd.env import MAPDParallelEnv
     from path_planning.envs.mapd.policies.neural_attf import NeuralATTFPolicy
+    from path_planning.envs.mapd.policies.cplp import CPLPPolicy
     from path_planning.envs.mapd.policies.token_passing import TokenPassingPolicy
 
     name = mapf_solver_config.get("mapf_solver_name", "neural_attf")
@@ -278,7 +281,10 @@ def solve_mapd(map_, agents, tasks, non_task_endpoints, mapf_solver_config: dict
                                   **{key: mapf_solver_config[key] for key in ("delay_times", "n_delays_per_agent",
                                                                               "delay_interval")
                                      if mapf_solver_config.get(key) is not None}})
-    if name == "token_passing":
+    if name == "cplp":
+        policy = CPLPPolicy(map_, agents, non_task_endpoints,
+                            **{"dt": dt, "seed": seed, **mapf_solver_config.get("cplp_options", {})})
+    elif name == "token_passing":
         policy = TokenPassingPolicy(map_, agents, non_task_endpoints,
                                     **{"seed": seed, **mapf_solver_config.get("token_passing_options", {})})
     else:
