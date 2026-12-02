@@ -3,12 +3,16 @@
 ::
 
     python scripts/mapd/run_mapd_env.py --tasks config/tasks.yaml --agents config/agents.yaml \\
-        [--map path_planning/maps/2d/2d_mapd.yaml] [--policy neural_attf|greedy] \\
+        [--map path_planning/maps/2d/2d_mapd.yaml] [--policy neural_attf|token_passing|greedy] \\
         [--collision-mode hold|report|terminate] [--delay 0.0] [--horizon 2000] [--seed 42] [--gif] [--render]
 
     # a converted Kiva instance: its own agents, 500 random tasks between its task endpoints
     python scripts/mapd/run_mapd_env.py --map path_planning/maps/kiva_map/kiva-10-500-5.yaml \\
         --random-tasks 500 --task-freq 0.5 --no-inflate --horizon 5000
+
+    # Lodz97's k-TP on it, with 10 scheduled delays per agent
+    python scripts/mapd/run_mapd_env.py --map path_planning/maps/kiva_map/kiva-20-500-5.yaml \\
+        --random-tasks 500 --no-inflate --horizon 5000 --policy token_passing --k 1 --n-delays-per-agent 10
 
 The fleet and the task stream come from the tasks file (agent types from the agents file; none: point
 particles), or, without ``--tasks``, from the map file: its ``agents`` (``--agent-type`` with ``--agents`` gives
@@ -36,7 +40,7 @@ from run_neural_attf import DEFAULT_MAP_YAML, _make_map_mapd, _to_native_yaml  #
 
 from path_planning.agent.agent_types import load_agent_types  # noqa: E402
 from path_planning.envs.mapd import MAPDParallelEnv  # noqa: E402
-from path_planning.envs.mapd.policies import GreedyPolicy, NeuralATTFPolicy  # noqa: E402
+from path_planning.envs.mapd.policies import GreedyPolicy, NeuralATTFPolicy, TokenPassingPolicy  # noqa: E402
 from path_planning.tasks import TaskGenerator  # noqa: E402
 from path_planning.utils.util import (points_to_roadmap_frame, read_mapd_from_yaml, set_global_seed,  # noqa: E402
                                       write_to_yaml)
@@ -55,12 +59,22 @@ def add_scenario_args(ap) -> None:
                     help="do not inflate obstacles (point agents; keeps cells beside shelves, e.g. Kiva endpoints, free)")
     ap.add_argument("--observations", choices=("none", "full"), default="none",
                     help="per-agent observations (the shipped policies read none; full is slower)")
-    ap.add_argument("--policy", choices=("neural_attf", "greedy"), default="neural_attf")
+    ap.add_argument("--policy", choices=("neural_attf", "token_passing", "greedy"), default="neural_attf")
+    tp = ap.add_argument_group("token_passing (Lodz97's TP / k-TP / p-TP; point agents, grid)")
+    tp.add_argument("--k", type=int, default=0, help="k-TP: paths robust to k delays")
+    tp.add_argument("--p-max", type=float, default=1.0, help="p-TP: largest conflict probability allowed")
+    tp.add_argument("--pd", type=float, default=None, help="p-TP: the delay probability its chains assume")
+    tp.add_argument("--p-iter", type=int, default=1, help="p-TP: re-plans allowed per path")
+    tp.add_argument("--replan-every-k-delays", action="store_true", help="k-TP: re-plan an agent every k delays")
     ap.add_argument("--encoder", default=None,
                     help="neural_attf, grid: a Neural A* checkpoint (e.g. logs/neural_attf/epoch=49-step=3200.ckpt) "
                          "whose U-Net guides the low-level A* (Neural STA*); none: plain STA*")
     ap.add_argument("--collision-mode", choices=("hold", "report", "terminate"), default="hold")
     ap.add_argument("--delay", type=float, default=0.0, help="per-tick probability an agent is held")
+    ap.add_argument("--n-delays-per-agent", type=int, default=0,
+                    help="scheduled delays: ticks drawn per agent (Lodz97's delay model)")
+    ap.add_argument("--delay-interval", type=int, default=None,
+                    help="scheduled delays are drawn from ticks 1 .. this - 1 (default: the horizon)")
     ap.add_argument("--horizon", type=int, default=2000)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--continuous", action="store_true", help="continuous roadmap (default: grid)")
@@ -112,6 +126,7 @@ def build(args, generator: TaskGenerator | None = None):
     env = MAPDParallelEnv(map_, generator, agents=agents, parking=parking,
                           config={"horizon": args.horizon, "collision_mode": args.collision_mode,
                                   "delay_probability": args.delay, "seed": args.seed,
+                                  "n_delays_per_agent": args.n_delays_per_agent, "delay_interval": args.delay_interval,
                                   "observations": args.observations})
     obs, infos = env.reset(seed=args.seed)
     if args.policy == "neural_attf":
@@ -126,6 +141,14 @@ def build(args, generator: TaskGenerator | None = None):
             guidance = {"encoder": encoder, "device": device, "grid_overlay": GridOverlay(map_)}
         policy = NeuralATTFPolicy(map_, env.fleet, parking, heuristic_type="manhattan" if discrete else "euclidean",
                                   low_level="sipp" if bodied else "grid", **guidance)
+    elif args.policy == "token_passing":
+        if generator.agent_types is not None:
+            raise SystemExit("--policy token_passing plans point agents only (leave out --agents)")
+        if args.continuous:
+            raise SystemExit("--policy token_passing plans on grids only (leave out --continuous)")
+        policy = TokenPassingPolicy(map_, env.fleet, parking, k=args.k, p_max=args.p_max, pd=args.pd,
+                                    p_iter=args.p_iter, replan_every_k_delays=args.replan_every_k_delays,
+                                    seed=args.seed)
     else:
         policy = GreedyPolicy(map_)
     return env, policy, obs, infos, road_map

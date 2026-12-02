@@ -41,9 +41,11 @@ class Environment(EnvironmentBase):
         cost_map: CostMap = None,
         alpha: float = 0.001,
         static_blocked: Optional[dict] = None,
+        rest_obstacles: Optional[dict] = None,
     ):
         """``static_blocked``: a ``{point: bool}`` cache of ``graph_map.in_collision`` shared across
-        environments on the same (unchanged) map; None: ask the map every time."""
+        environments on the same (unchanged) map; None: ask the map every time. ``rest_obstacles``:
+        ``{point: t0}``, points blocked from step ``t0`` on (an agent that rests there for good)."""
         # Initialize point-keyed obstacle bookkeeping BEFORE super().__init__()
         # because the base constructor invokes self.make_agent_dict(), which
         # is overridden here to call self.state_valid() — and state_valid()
@@ -51,6 +53,7 @@ class Environment(EnvironmentBase):
         self.point_obstacles = {tuple(o) for o in (obstacles or [])}
         self.moving_obstacles = {} if moving_obstacles is None else moving_obstacles
         self.static_blocked = static_blocked
+        self.rest_obstacles = {} if rest_obstacles is None else rest_obstacles
         self.cost_map = cost_map
         self.alpha = alpha
         self.ignore_agent_dict = {agent["name"]: False for agent in agents}
@@ -81,6 +84,10 @@ class Environment(EnvironmentBase):
             return False
         if (pt[0], pt[1], state.time) in self.moving_obstacles:
             return False
+        if self.rest_obstacles:
+            t0 = self.rest_obstacles.get(pt)
+            if t0 is not None and state.time >= t0:
+                return False
         cache = self.static_blocked
         if cache is None:
             blocked = self.graph_map.in_collision(pt)

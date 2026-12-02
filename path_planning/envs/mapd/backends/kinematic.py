@@ -50,8 +50,14 @@ class KinematicBackend(Backend):
         self.graph_map = graph_map
         self.collision_mode = collision_mode
         self.delay_probability = float(delay_probability)
+        self.delay_times = {}            # agent -> ticks it is delayed at (if moving), see set_delay_times
 
     # ------------------------------------------------------------------ state
+    def set_delay_times(self, times: dict) -> None:
+        """Scheduled delays: ``{agent: ticks}``; at those ticks a moving agent is held in place (and counts
+        as delayed), on top of ``delay_probability``."""
+        self.delay_times = {name: set(int(t) for t in ticks) for name, ticks in (times or {}).items()}
+
     def reset(self, agents, rng) -> dict:
         self.rng = rng
         self.names = [a["name"] for a in agents]
@@ -80,7 +86,7 @@ class KinematicBackend(Backend):
             seg = segments.get(name)
             if seg is None or not seg.active:
                 moves[name], nxt[name] = [], now[name]
-            elif self.rng.random() < self.delay_probability:
+            elif self.rng.random() < self.delay_probability or t in self.delay_times.get(name, ()):
                 moves[name], nxt[name] = [], now[name]
                 delayed.add(name)
             else:

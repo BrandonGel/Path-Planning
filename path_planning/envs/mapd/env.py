@@ -23,7 +23,9 @@ most ``max_speed x dt`` per tick. An episode terminates when the generator's run
 ``mode``), or at the first collision with ``collision_mode="terminate"``; it is truncated at ``horizon``.
 
 Config (``config`` dict; defaults in ``DEFAULTS``): ``dt``, ``horizon``, ``collision_mode`` (hold | report |
-terminate), ``delay_probability``, ``seed``, ``goal_tolerance`` (how close counts as on a waypoint),
+terminate), ``delay_probability``, scheduled delays (``delay_times``: ``{agent: [ticks]}``, or
+``n_delays_per_agent`` ticks drawn per agent at each reset from ``1 .. delay_interval - 1``, default the
+horizon, as Lodz97's MAPD code does; a moving agent is held at those ticks), ``seed``, ``goal_tolerance`` (how close counts as on a waypoint),
 ``static_check`` (check commanded moves against the map's obstacles: "commands" pose / velocity only,
 "all" paths too, "off"), ``k_tasks`` / ``m_agents`` (observation sizes), ``observations`` ("full", or "none"
 for planners that only read ``world()``: every observation is then None and a numeric ``claim`` names no
@@ -67,6 +69,7 @@ from path_planning.tasks.task_generator import TaskGenerator
 
 DEFAULTS = {
     "dt": 1.0, "horizon": 2000, "collision_mode": "hold", "delay_probability": 0.0, "seed": 0,
+    "delay_times": None, "n_delays_per_agent": 0, "delay_interval": None,
     "goal_tolerance": 1e-6, "static_check": "commands", "k_tasks": 8, "m_agents": 8, "observations": "full",
     "task_reward": 1.0, "collision_penalty": 1.0, "hold_penalty": 0.0, "step_penalty": 0.0,
 }
@@ -171,6 +174,11 @@ class MAPDParallelEnv(ParallelEnv):
         self.follower = PathFollower()
         self.t = 0
         first = self.backend.reset(self.fleet, random.Random(seed))
+        self.delay_times = self._delay_times(seed)
+        if hasattr(self.backend, "set_delay_times"):
+            self.backend.set_delay_times(self.delay_times)
+        elif self.delay_times:
+            raise ValueError("MAPD env: scheduled delays need a backend with set_delay_times")
         self._schedule = {name: [entry] for name, entry in first.items()}
         self.poses, self.headings = self.backend.poses(), self.backend.headings()
         for name in self.possible_agents:
@@ -186,6 +194,20 @@ class MAPDParallelEnv(ParallelEnv):
         if self.render_mode == "human":
             self.render()
         return obs, infos
+
+    def _delay_times(self, seed) -> dict:
+        """``{agent: sorted ticks}`` of scheduled delays for this episode (empty: none)."""
+        cfg = self.config
+        if cfg["delay_times"]:
+            return {name: sorted(int(t) for t in ticks) for name, ticks in cfg["delay_times"].items()}
+        n = int(cfg["n_delays_per_agent"] or 0)
+        if n <= 0:
+            return {}
+        interval = int(cfg["delay_interval"] or self.horizon)
+        if n > interval - 1:
+            raise ValueError(f"MAPD env: n_delays_per_agent {n} > the {interval - 1} ticks of delay_interval")
+        rng = random.Random(f"delays/{seed}")
+        return {name: sorted(rng.sample(range(1, interval), n)) for name in self.possible_agents}
 
     def _observe(self):
         """Every agent's observation (``observations.ObservationBuilder``; ``observations.build`` is the

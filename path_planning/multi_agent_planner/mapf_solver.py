@@ -14,6 +14,8 @@ from path_planning.utils.util import agents_yaml_to_roadmap_frame
 
 #: The solvers ``solve_mapf`` runs (``neural_attf`` is a MAPD planner: see ``solve_mapd``).
 MAPF_SOLVERS = ("cbs", "icbs", "ccbs", "sipp", "lacam", "lacam_random")
+#: The lifelong MAPD planners ``solve_mapd`` runs (``mapf_solver_name``; default ``neural_attf``).
+MAPD_SOLVERS = ("neural_attf", "token_passing")
 #: Solvers that take ``Agent`` bodies from the agent dicts.
 BODY_SOLVERS = ("cbs", "icbs", "ccbs", "sipp", "neural_attf")
 #: Solvers restricted to point particles (agent_radius 0, no ``"agent"``): LaCAM.
@@ -230,8 +232,11 @@ def solve_mapf(map_, agents,mapf_solver_config:dict) -> Tuple[dict, float]:
 
 
 def solve_mapd(map_, agents, tasks, non_task_endpoints, mapf_solver_config: dict, rng=None) -> dict:
-    """Life-long MAPD with Neural-ATTF (token passing; SIPP or grid low level), executed by the MAPD
-    environment (``path_planning.envs.mapd``: ``MAPDParallelEnv`` with ``NeuralATTFPolicy``).
+    """Life-long MAPD, executed by the MAPD environment (``path_planning.envs.mapd``: ``MAPDParallelEnv``),
+    with ``mapf_solver_name`` (see ``MAPD_SOLVERS``): ``"neural_attf"`` (default; ``NeuralATTFPolicy``,
+    token passing with a SIPP or grid low level) or ``"token_passing"`` (``TokenPassingPolicy``: Lodz97's
+    TP / k-TP / p-TP, point agents on a grid; ``token_passing_options`` = its ``k``, ``p_max``, ``pd``,
+    ``p_iter``, ``replan_every_k_delays``, ...).
 
     Inputs are in the roadmap frame (see ``util.mapd_agents_to_roadmap_frame`` / ``points_to_roadmap_frame``):
     ``agents`` (``name``, ``start``, optionally ``yaw``, their own ``"agent"`` and ``type``), ``tasks`` and
@@ -244,8 +249,9 @@ def solve_mapd(map_, agents, tasks, non_task_endpoints, mapf_solver_config: dict
     (``agent`` / ``agent_radius`` / ``agent_velocity`` / ``agent_clearance``), ``low_level`` ("sipp" |
     "grid"; default "sipp"), ``heuristic_type`` (default "euclidean"), ``horizon`` (ticks, default 2000),
     ``time_limit`` (wall seconds; default none), ``timestep_duration`` (default 1), ``delay_probability``
-    (default 0), ``seed`` (default 0; or pass ``rng``, a ``random.Random``, which then seeds the delays)
-    and ``neural_attf_options`` (more ``NeuralATTF`` keyword arguments).
+    (default 0), scheduled delays (``delay_times``, or ``n_delays_per_agent`` with ``delay_interval``: see
+    ``MAPDParallelEnv``), ``seed`` (default 0; or pass ``rng``, a ``random.Random``, which then seeds the
+    delays) and ``neural_attf_options`` (more ``NeuralATTF`` keyword arguments).
 
     A task counts as completed on the tick its agent reaches the last waypoint (the environment's rule).
 
@@ -256,25 +262,36 @@ def solve_mapd(map_, agents, tasks, non_task_endpoints, mapf_solver_config: dict
     collision-free) and ``collision`` from the exact check, plus the environment's ``task_stats``."""
     from path_planning.envs.mapd.env import MAPDParallelEnv
     from path_planning.envs.mapd.policies.neural_attf import NeuralATTFPolicy
+    from path_planning.envs.mapd.policies.token_passing import TokenPassingPolicy
 
-    agents = with_bodies(list(agents), mapf_solver_config, "neural_attf")
+    name = mapf_solver_config.get("mapf_solver_name", "neural_attf")
+    if name not in MAPD_SOLVERS:
+        raise ValueError(f"solve_mapd: mapf_solver_name must be one of {MAPD_SOLVERS}, got {name!r}")
+    agents = with_bodies(list(agents), mapf_solver_config, name)
     dt = float(mapf_solver_config.get("timestep_duration", 1.0))
     horizon = int(mapf_solver_config.get("horizon", 2000))
     time_limit = mapf_solver_config.get("time_limit") or float("inf")
     seed = rng.getrandbits(32) if rng is not None else int(mapf_solver_config.get("seed", 0))
     env = MAPDParallelEnv(map_, tasks, agents=agents, parking=non_task_endpoints,
                           config={"dt": dt, "horizon": horizon, "seed": seed, "observations": "none",
-                                  "delay_probability": float(mapf_solver_config.get("delay_probability", 0.0))})
-    policy = NeuralATTFPolicy(map_, agents, non_task_endpoints,
-                              heuristic_type=mapf_solver_config.get("heuristic_type", "euclidean"),
-                              low_level=mapf_solver_config.get("low_level", "sipp"), timestep_duration=dt,
-                              **mapf_solver_config.get("neural_attf_options", {}))
+                                  "delay_probability": float(mapf_solver_config.get("delay_probability", 0.0)),
+                                  **{key: mapf_solver_config[key] for key in ("delay_times", "n_delays_per_agent",
+                                                                              "delay_interval")
+                                     if mapf_solver_config.get(key) is not None}})
+    if name == "token_passing":
+        policy = TokenPassingPolicy(map_, agents, non_task_endpoints,
+                                    **{"seed": seed, **mapf_solver_config.get("token_passing_options", {})})
+    else:
+        policy = NeuralATTFPolicy(map_, agents, non_task_endpoints,
+                                  heuristic_type=mapf_solver_config.get("heuristic_type", "euclidean"),
+                                  low_level=mapf_solver_config.get("low_level", "sipp"), timestep_duration=dt,
+                                  **mapf_solver_config.get("neural_attf_options", {}))
     st = time.perf_counter()
     obs, infos = env.reset(seed=seed)
     while env.agents and time.perf_counter() - st < time_limit:
         obs, _, _, _, infos = env.step(policy.act(obs, infos, env.world()))
     extra = {**policy.stats(), "runtime": time.perf_counter() - st, "tasks_created": list(env.generator.created)}
-    config = {"mapf_solver_name": "neural_attf", "agent_radius": 0.0, "agent_velocity": 0.0, "time_limit": None,
+    config = {"mapf_solver_name": name, "agent_radius": 0.0, "agent_velocity": 0.0, "time_limit": None,
               "max_iterations": None, "heuristic_type": "euclidean", **mapf_solver_config}
     return env.summary(extra, config)
 
