@@ -235,8 +235,8 @@ def solve_mapd(map_, agents, tasks, non_task_endpoints, mapf_solver_config: dict
     """Life-long MAPD, executed by the MAPD environment (``path_planning.envs.mapd``: ``MAPDParallelEnv``),
     with ``mapf_solver_name`` (see ``MAPD_SOLVERS``): ``"neural_attf"`` (default; ``NeuralATTFPolicy``,
     token passing with a SIPP or grid low level) or ``"token_passing"`` (``TokenPassingPolicy``: Lodz97's
-    TP / k-TP / p-TP, point agents on a grid; ``token_passing_options`` = its ``k``, ``p_max``, ``pd``,
-    ``p_iter``, ``replan_every_k_delays``, ...).
+    TP / k-TP / p-TP, and TPTS with ``task_swaps``; point agents on a grid; ``token_passing_options`` = its
+    ``k``, ``p_max``, ``pd``, ``p_iter``, ``task_swaps``, ``replan_every_k_delays``, ...).
 
     Inputs are in the roadmap frame (see ``util.mapd_agents_to_roadmap_frame`` / ``points_to_roadmap_frame``):
     ``agents`` (``name``, ``start``, optionally ``yaw``, their own ``"agent"`` and ``type``), ``tasks`` and

@@ -39,6 +39,10 @@ class TestRuns(unittest.TestCase):
     def test_p_tp(self):
         self.check(run({"delay_probability": 0.05}, p_max=0.5, pd=0.05, p_iter=2))
 
+    def test_tpts(self):
+        self.check(run({"n_delays_per_agent": 5, "delay_interval": 60}, task_swaps=True))
+        self.check(run(k=1, task_swaps=True))
+
 
 class TestPlanner(unittest.TestCase):
     def planner(self, **kw):
@@ -80,6 +84,47 @@ class TestPlanner(unittest.TestCase):
         tp.token["agents"]["a0"] = [(2.5, 4.5), (3.5, 4.5), (4.5, 4.5), (5.5, 4.5), (6.5, 4.5)]
         tp._plan_leg("a1", (1.5, 4.5), (7.5, 4.5), {}, [], 0)
         self.assertTrue(tp.token["prob_exceeded"])
+
+
+class TestTaskSwaps(unittest.TestCase):
+    TASK = [(4.5, 4.5), (4.5, 0.5)]
+
+    def planner(self, a1_start):
+        agents = [{"name": "a0", "start": (0.5, 8.5)}, {"name": "a1", "start": a1_start}]
+        tp = TokenPassing(grid_map(), agents, PARKING, task_swaps=True)
+        tp.update_tasks(0, [{"task_name": "t", "waypoints": self.TASK}])
+        route = tp._plan_route("a0", (0.5, 8.5), self.TASK, {"a1": [a1_start]}, [])
+        tp.token["tasks"].pop("t")
+        tp._commit("a0", (0.5, 8.5), {"task_name": "t", "start": self.TASK[0], "goal": self.TASK[-1],
+                                      "waypoints": list(self.TASK), "next_wp": 0}, route)
+        return tp
+
+    def test_a_nearer_agent_takes_the_task(self):
+        tp = self.planner((4.5, 5.5))
+        tp._get_task("a1", (4.5, 5.5))
+        self.assertEqual(tp.token["agents_to_tasks"]["a1"]["task_name"], "t")
+        self.assertEqual(tp.token["agents"]["a1"].index(self.TASK[0]), 1)
+        self.assertNotEqual(tp.token["agents_to_tasks"].get("a0", {}).get("task_name"), "t")
+        self.assertEqual(tp.get_n_swaps(), 1)
+
+    def test_a_farther_agent_does_not(self):
+        tp = self.planner((8.5, 0.5))
+        path = tp.token["agents"]["a0"]
+        tp._get_task("a1", (8.5, 0.5))
+        self.assertEqual(tp.token["agents_to_tasks"]["a0"]["task_name"], "t")
+        self.assertIs(tp.token["agents"]["a0"], path)
+        self.assertEqual(tp.get_n_swaps(), 0)
+
+    def test_the_env_hands_a_task_over_whatever_the_order(self):
+        tasks = [{"task_name": "t", "start_time": 0, "waypoints": self.TASK}]
+        env = MAPDParallelEnv(grid_map(), tasks, agents=[{"name": "x", "start": (0.5, 0.5)},
+                                                          {"name": "y", "start": (8.5, 8.5)}],
+                              config={"horizon": 20, "observations": "none"})
+        env.reset(seed=0)
+        env.step({"y": {"claim": "t"}})
+        _, _, _, _, infos = env.step({"x": {"claim": "t"}, "y": {"release": True}})     # x comes first
+        self.assertIsNone(infos["x"]["claim_error"])
+        self.assertEqual(env.task_book.claimed_by["t"], "x")
 
 
 class TestMarkovChains(unittest.TestCase):

@@ -232,15 +232,17 @@ class MAPDParallelEnv(ParallelEnv):
         claim_error, consumed_n, segments, blocked = {}, {}, {}, set()
         check = self.config["static_check"]
 
-        # Phase A: actions -> segments. , , then . .
+        # Phase A: actions -> segments. Every release goes before any claim, so a task handed from one
+        # agent to another (one releases, the other claims) changes hands whatever the agents' order.
+        cmds = {name: parse_action(actions.get(name), self.visible.get(name, [])) for name in self.agents}
+        for name in self.agents:
+            if cmds[name].release:
+                self.task_book.release(name)
         for name in self.agents:
             agent_pos = self.poses[name]
 
-            # Per agent: parse the action, apply release / claim (a refused claim
-            # is reported in infos, not raised)
-            cmd = parse_action(actions.get(name), self.visible.get(name, []))
-            if cmd.release:
-                self.task_book.release(name)
+            # Per agent: apply the claim (a refused claim is reported in infos, not raised)
+            cmd = cmds[name]
             if cmd.claim is not None:
                 claim_error[name] = self.task_book.claim(name, self.types[name], cmd.claim, self.t)
             elif cmd.error:

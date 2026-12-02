@@ -15,7 +15,8 @@ from path_planning.multi_agent_planner.decentralized.token_passing import TokenP
 
 class TokenPassingPolicy:
     """``graph_map``, ``agents`` (the env's ``fleet``) and ``parking`` as for ``TokenPassing``; the other
-    keyword arguments go to it (``k``, ``p_max``, ``pd``, ``p_iter``, ``a_star_max_iter``, ``seed``)."""
+    keyword arguments go to it (``k``, ``p_max``, ``pd``, ``p_iter``, ``task_swaps`` (TPTS), ``a_star_max_iter``,
+    ``seed``)."""
 
     name = "token_passing"
 
@@ -60,8 +61,11 @@ class TokenPassingPolicy:
                 action["path"] = list(path)
                 self.paths_sent += 1
             entry = token["agents_to_tasks"].get(name)
-            if entry and entry.get("task_name") in world["tasks"]:
-                action["claim"] = entry["task_name"]
+            want = entry["task_name"] if entry and entry.get("task_name") in world["tasks"] else None
+            if agents[name].get("claim") not in (None, want):     # the task went to another agent (TPTS)
+                action["release"] = True
+            if want is not None:
+                action["claim"] = want
             actions[name] = action
         self._synced = set(infos)
         return actions
@@ -69,5 +73,5 @@ class TokenPassingPolicy:
     def stats(self) -> dict:
         p = self.planner
         return {"policy": self.name, "algo_time": self.algo_time, "paths_sent": self.paths_sent,
-                "n_replans": p.get_n_replans(), "planner_completed_tasks": p.get_completed_tasks(),
+                "n_replans": p.get_n_replans(), "n_swaps": p.get_n_swaps(), "planner_completed_tasks": p.get_completed_tasks(),
                 "k": p.k, "p_max": p.p_max, "pd": p.pd}

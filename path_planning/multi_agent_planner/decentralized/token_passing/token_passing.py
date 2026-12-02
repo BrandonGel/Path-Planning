@@ -15,6 +15,11 @@ the nearest free non-task endpoint unless it may idle where it is. Robustness:
   probability ``pd`` per step, see ``MarkovChains``) exceeds ``p_max`` is re-planned (up to ``p_iter``
   times) with its likeliest conflict point blocked.
 
+``task_swaps`` (TPTS, Token Passing with Task Swaps; Ma et al., "Lifelong Multi-Agent Path Finding for
+Online Pickup and Delivery Tasks", AAMAS 2017): an idle agent also considers, nearest first, the tasks of
+agents still on their way to the pickup; it takes one if it reaches the pickup sooner than that agent
+would, which then gives the task up (stops where it is) and looks for a task at once itself.
+
 Point agents on a grid only (unit moves on cell centres), as in the original. Differences from it:
 points are the map's cell centres (``resolution`` apart); a task may have more than two waypoints (planned
 leg by leg); ``get_closest_task_name`` takes the nearest task (the original never updated its running
@@ -38,7 +43,7 @@ def _pt(p) -> tuple:
 class TokenPassing:
     def __init__(self, graph_map, agents, non_task_endpoints, k: int = 0, p_max: float = 1.0, pd=None,
                  p_iter: int = 1, a_star_max_iter: int = 4000, deadlock_patience: int = 5,
-                 deadlock_radius: int = 4, seed: int = 0):
+                 deadlock_radius: int = 4, task_swaps: bool = False, seed: int = 0):
         """``graph_map``: a grid ``GraphSampler``; ``agents``: dicts with ``name`` and ``start`` (roadmap frame;
         no ``"agent"`` body); ``non_task_endpoints``: the parking points (at least one per agent)."""
         if not getattr(graph_map, "use_discrete_space", False):
@@ -70,6 +75,7 @@ class TokenPassing:
         self.a_star_max_iter = int(a_star_max_iter)
         self.deadlock_patience = int(deadlock_patience)
         self.deadlock_radius = int(deadlock_radius)
+        self.task_swaps = bool(task_swaps)
         self.rng = random.Random(seed)
         self.resolution = float(getattr(graph_map, "resolution", 1.0))
         self._static_blocked = {}
@@ -87,6 +93,7 @@ class TokenPassing:
         t["agents_to_tasks"] = {}
         t["completed_tasks"] = 0
         t["n_replans"] = 0
+        t["n_swaps"] = 0
         t["path_ends"] = set()
         t["occupied_non_task_endpoints"] = set()
         t["delayed_agents"] = []
@@ -123,6 +130,9 @@ class TokenPassing:
 
     def get_k(self):
         return self.k
+
+    def get_n_swaps(self):
+        return self.token["n_swaps"]
 
     def get_idle_agents(self) -> dict:
         return {name: path for name, path in self.token["agents"].items() if len(path) == 1}
@@ -325,43 +335,130 @@ class TokenPassing:
         idle_agents = self.get_idle_agents()
         while idle_agents:
             name = self.rng.choice(list(idle_agents))
-            all_idle_agents = {n: p for n, p in token["agents"].items() if n != name}
-            all_delayed_agents = [n for n in token["delayed_agents"] if n != name]
-            agent_pos = _pt(idle_agents.pop(name)[0])
-            entry = token["agents_to_tasks"].get(name)
-            available = {}
-            if entry is None:
-                ends = token["path_ends"] - {agent_pos}
-                goals = self.get_agents_to_tasks_goals()
-                for task_name, task in token["tasks"].items():
-                    if token["task_agent"].get(task_name, name) != name:
-                        continue
-                    if task[0] in ends or task[-1] in ends or task[0] in goals or task[-1] in goals:
-                        continue
-                    available[task_name] = task
-            if entry is None and not available:
-                if not self.check_safe_idle(agent_pos):
-                    self.go_to_closest_non_task_endpoint(name, agent_pos, all_idle_agents, all_delayed_agents)
+            self._get_task(name, _pt(idle_agents.pop(name)[0]))
+
+    def _others(self, name):
+        """The token paths and delayed agents other than ``name``'s, as the planner of ``name`` sees them."""
+        return ({n: p for n, p in self.token["agents"].items() if n != name},
+                [n for n in self.token["delayed_agents"] if n != name])
+
+    def _free_tasks(self, name, agent_pos) -> dict:
+        """The pending tasks ``name`` may take: neither end on another path's end or an assigned goal."""
+        token = self.token
+        ends = token["path_ends"] - {agent_pos}
+        goals = self.get_agents_to_tasks_goals()
+        out = {}
+        for task_name, task in token["tasks"].items():
+            if token["task_agent"].get(task_name, name) != name:
                 continue
-            if entry is not None:
-                task_name, task = entry["task_name"], entry["waypoints"]
-                remaining = task[entry.get("next_wp", 0):] or [entry["goal"]]
-            else:
-                task_name = self.get_closest_task_name(available, agent_pos)
-                task = remaining = available[task_name]
+            if task[0] in ends or task[-1] in ends or task[0] in goals or task[-1] in goals:
+                continue
+            out[task_name] = task
+        return out
+
+    def _swappable_tasks(self, name, agent_pos) -> dict:
+        """TPTS: ``{task: owner}`` for the tasks of other agents still on their way to the pickup (a path
+        that is not just where they stand), that ``name`` may take: neither end on a path end or an
+        assigned goal other than the owner's."""
+        token = self.token
+        out = {}
+        for owner, entry in token["agents_to_tasks"].items():
+            if owner == name or entry["task_name"] == "safe_idle" or entry.get("next_wp", 0) != 0:
+                continue
+            path = token["agents"][owner]
+            if len(path) <= 1 or entry["start"] not in path:
+                continue
+            if token["task_agent"].get(entry["task_name"], name) != name:
+                continue
+            ends = token["path_ends"] - {agent_pos, path[-1]}
+            goals = {e["goal"] for n, e in token["agents_to_tasks"].items() if n != owner}
+            task = entry["waypoints"]
+            if task[0] in ends or task[-1] in ends or task[0] in goals or task[-1] in goals:
+                continue
+            out[entry["task_name"]] = owner
+        return out
+
+    def _commit(self, name, agent_pos, entry, route) -> None:
+        token = self.token
+        if name in token["delayed_agents_to_reach_task_start"]:
+            token["delayed_agents_to_reach_task_start"].remove(name)
+        self.update_ends(agent_pos)
+        token["path_ends"].add(route[-1])
+        entry["predicted_cost"] = len(route)
+        token["agents_to_tasks"][name] = entry
+        token["agents"][name] = route
+
+    def _get_task(self, name, agent_pos, depth: int = 0) -> None:
+        """Token for idle agent ``name`` at ``agent_pos``: resume its task, take one (with ``task_swaps``,
+        possibly another agent's), or idle / park."""
+        token = self.token
+        all_idle_agents, all_delayed_agents = self._others(name)
+        entry = token["agents_to_tasks"].get(name)
+        if entry is not None:
+            remaining = entry["waypoints"][entry.get("next_wp", 0):] or [entry["goal"]]
             route = self._plan_route(name, agent_pos, remaining, all_idle_agents, all_delayed_agents)
             if route is None:
                 if not token["delayed_agents"] and not token["prob_exceeded"]:
                     self.deadlock_recovery(name, agent_pos, all_idle_agents, all_delayed_agents)
-                continue
-            if entry is None:
+                return
+            self._commit(name, agent_pos, entry, route)
+            return
+        available = self._free_tasks(name, agent_pos)
+        owners = self._swappable_tasks(name, agent_pos) if self.task_swaps and depth <= len(self.agents) else {}
+        if not available and not owners:
+            if not self.check_safe_idle(agent_pos):
+                self.go_to_closest_non_task_endpoint(name, agent_pos, all_idle_agents, all_delayed_agents)
+            return
+        # nearest first; a free task is planned (its failure ends the search, as in TP), another agent's
+        # is taken only if this agent gets to its pickup sooner
+        tasks = dict(available)
+        for task_name, owner in owners.items():
+            tasks[task_name] = token["agents_to_tasks"][owner]["waypoints"]
+        order = sorted(tasks, key=lambda n: self.admissible_heuristic(tasks[n][0], agent_pos))
+        for task_name in order:
+            owner = owners.get(task_name)
+            if owner is None:
+                task = available[task_name]
+                route = self._plan_route(name, agent_pos, task, all_idle_agents, all_delayed_agents)
+                if route is None:
+                    if not token["delayed_agents"] and not token["prob_exceeded"]:
+                        self.deadlock_recovery(name, agent_pos, all_idle_agents, all_delayed_agents)
+                    return
                 token["tasks"].pop(task_name)
-                entry = {"task_name": task_name, "start": task[0], "goal": task[-1], "waypoints": list(task),
-                         "next_wp": 0}
-            if name in token["delayed_agents_to_reach_task_start"]:
-                token["delayed_agents_to_reach_task_start"].remove(name)
-            self.update_ends(agent_pos)
-            token["path_ends"].add(route[-1])
-            entry["predicted_cost"] = len(route)
-            token["agents_to_tasks"][name] = entry
-            token["agents"][name] = route
+                self._commit(name, agent_pos, {"task_name": task_name, "start": task[0], "goal": task[-1],
+                                               "waypoints": list(task), "next_wp": 0}, route)
+                return
+            if self._swap(name, agent_pos, owner, depth):
+                return
+        if not available and not self.check_safe_idle(agent_pos):
+            self.go_to_closest_non_task_endpoint(name, agent_pos, *self._others(name))
+
+    def _swap(self, name, agent_pos, owner, depth) -> bool:
+        """TPTS: take ``owner``'s task if ``name`` reaches its pickup sooner; ``owner`` then stops where it
+        is and gets a task itself. False (nothing changed) otherwise."""
+        token = self.token
+        old_path, old_entry = token["agents"][owner], token["agents_to_tasks"][owner]
+        task = old_entry["waypoints"]
+        owner_arrives = old_path.index(task[0])
+        # one cell per step: no path gets there sooner than the grid distance (skips hopeless plans)
+        if self.admissible_heuristic(agent_pos, task[0]) / self.resolution >= owner_arrives - 1e-9:
+            return False
+        token["agents"][owner] = [old_path[0]]          # plan as if the owner had stopped
+        all_idle_agents, all_delayed_agents = self._others(name)
+        route = self._plan_route(name, agent_pos, task, all_idle_agents, all_delayed_agents)
+        if route is None or route.index(task[0]) >= owner_arrives:
+            token["agents"][owner] = old_path
+            return False
+        # the owner gives the task up where it stands
+        self.update_ends(old_path[-1])
+        if old_path[0] in self._endpoint_set:
+            token["occupied_non_task_endpoints"].add(old_path[0])
+        else:
+            token["path_ends"].add(old_path[0])
+        token["agents_to_tasks"].pop(owner)
+        if owner in token["delayed_agents_to_reach_task_start"]:
+            token["delayed_agents_to_reach_task_start"].remove(owner)
+        self._commit(name, agent_pos, {**old_entry, "next_wp": 0}, route)
+        token["n_swaps"] += 1
+        self._get_task(owner, _pt(old_path[0]), depth + 1)
+        return True

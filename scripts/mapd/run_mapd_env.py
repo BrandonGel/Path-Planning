@@ -66,6 +66,8 @@ def add_scenario_args(ap) -> None:
     tp.add_argument("--pd", type=float, default=None, help="p-TP: the delay probability its chains assume")
     tp.add_argument("--p-iter", type=int, default=1, help="p-TP: re-plans allowed per path")
     tp.add_argument("--replan-every-k-delays", action="store_true", help="k-TP: re-plan an agent every k delays")
+    tp.add_argument("--task-swaps", action="store_true",
+                    help="TPTS: an idle agent may take a task whose agent has not reached its pickup yet")
     ap.add_argument("--encoder", default=None,
                     help="neural_attf, grid: a Neural A* checkpoint (e.g. logs/neural_attf/epoch=49-step=3200.ckpt) "
                          "whose U-Net guides the low-level A* (Neural STA*); none: plain STA*")
@@ -148,7 +150,7 @@ def build(args, generator: TaskGenerator | None = None):
             raise SystemExit("--policy token_passing plans on grids only (leave out --continuous)")
         policy = TokenPassingPolicy(map_, env.fleet, parking, k=args.k, p_max=args.p_max, pd=args.pd,
                                     p_iter=args.p_iter, replan_every_k_delays=args.replan_every_k_delays,
-                                    seed=args.seed)
+                                    task_swaps=args.task_swaps, seed=args.seed)
     else:
         policy = GreedyPolicy(map_)
     return env, policy, obs, infos, road_map
