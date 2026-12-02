@@ -192,6 +192,52 @@ class TestStream(unittest.TestCase):
                          [[], ["early"], [], [], [], ["late"], []])
         self.assertTrue(generator.finished(2))
 
+    def test_a_list_of_tasks_is_released_in_the_maps_frame(self):
+        generator = TaskGenerator.from_list([{"task_name": "t", "start_time": 0, "waypoints": [[1.2, 2.9], [3.5, 3.5]]}])
+        generator.set_map(grid_map())
+        self.assertEqual(generator.release(0)[0]["waypoints"], [(1.5, 2.5), (3.5, 3.5)])     # snapped to cell centres
+        self.assertEqual(generator.goal_points(), [(1.5, 2.5), (3.5, 3.5)])
+
+    def test_generate_between_endpoints(self):
+        ends = [[0.5, 0.5], [1.5, 0.5], [2.5, 0.5], [3.5, 0.5]]
+        generator = TaskGenerator.generate(6, 0.5, endpoints=ends, agents=2, seed=3)
+        tasks = [task for t in range(12) for task in generator.release(t)]
+        self.assertEqual([task["task_name"] for task in tasks], [f"task{i}" for i in range(6)])
+        self.assertEqual([task["start_time"] for task in tasks], [0, 2, 4, 6, 8, 10])        # 0.5 per tick
+        for task in tasks:
+            pickup, delivery = task["waypoints"]
+            self.assertNotEqual(pickup, delivery)
+            self.assertIn(list(pickup), ends)
+        self.assertEqual(generator.target, 6)
+        self.assertTrue(generator.finished(6))
+        again = TaskGenerator.generate(6, 0.5, endpoints=ends, agents=2, seed=3)
+        self.assertEqual([e["goals"] for e in again.task_pool], [e["goals"] for e in generator.task_pool])
+
+    def test_generate_from_location_pairs(self):
+        starts, goals = [[[0.5, 0.5], [0.5, 1.5]]], [[[5.5, 5.5], [6.5, 6.5]], [[7.5, 7.5], [8.5, 8.5]]]
+        generator = TaskGenerator.generate(4, 1.0, start_pairs=starts, goal_pairs=goals, seed=0)
+        for entry in generator.task_pool:
+            first, g0, g1, last = entry["goals"]
+            self.assertEqual((first, last), ((0.5, 0.5), (0.5, 1.5)))
+            self.assertIn([list(g0), list(g1)], goals)
+        self.assertEqual(generator.fleet, [])                    # the env is given the agents
+
+    def test_generate_poisson_releases_one_at_a_time_in_order(self):
+        generator = TaskGenerator.generate(20, 0.5, endpoints=[[0.5, 0.5], [1.5, 0.5]], distribution="poisson", seed=1)
+        times = [(t, task["task_name"]) for t in range(500) for task in generator.release(t)]
+        self.assertEqual([name for _, name in times], [f"task{i}" for i in range(20)])
+        self.assertEqual([t for t, _ in times], sorted(t for t, _ in times))
+        self.assertNotEqual(len({t for t, _ in times}), 1)
+
+    def test_generate_rejects_bad_input(self):
+        ends = [[0.5, 0.5], [1.5, 0.5]]
+        for kwargs in ({}, {"endpoints": ends, "start_pairs": [[ends[0], ends[1]]]}, {"endpoints": ends[:1]},
+                       {"start_pairs": [[ends[0], ends[1]]]}, {"endpoints": ends, "distribution": "normal"}):
+            with self.assertRaises(ValueError, msg=kwargs):
+                TaskGenerator.generate(3, 1.0, **kwargs)
+        with self.assertRaises(ValueError):
+            TaskGenerator.generate(0, 1.0, endpoints=ends)
+
 
 class TestRuns(unittest.TestCase):
     PARKING = [(0.5, 8.5), (4.5, 8.5), (8.5, 8.5)]

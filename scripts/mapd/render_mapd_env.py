@@ -6,17 +6,17 @@ with ``MAPDRenderer``: agent footprints and headings, kept paths, trails, open t
 ::
 
     # live window (the default when no output is given); the last frame stays open at the end
-    python scripts/mapf/render_mapd_env.py --tasks config/tasks.yaml --agents config/agents.yaml
+    python scripts/mapd/render_mapd_env.py --tasks config/tasks.yaml --agents config/agents.yaml
 
     # step through it: a key press or click advances one tick
-    python scripts/mapf/render_mapd_env.py --tasks config/tasks.yaml --agents config/agents.yaml --step
+    python scripts/mapd/render_mapd_env.py --tasks config/tasks.yaml --agents config/agents.yaml --step
 
     # video of ticks 50-150, every 2nd tick, without a window
-    python scripts/mapf/render_mapd_env.py --tasks config/tasks.yaml --agents config/agents.yaml \\
+    python scripts/mapd/render_mapd_env.py --tasks config/tasks.yaml --agents config/agents.yaml \\
         --no-show --video run.mp4 --start 50 --stop 150 --every 2
 
     # PNG snapshots at chosen ticks
-    python scripts/mapf/render_mapd_env.py --tasks config/tasks.yaml --agents config/agents.yaml \\
+    python scripts/mapd/render_mapd_env.py --tasks config/tasks.yaml --agents config/agents.yaml \\
         --no-show --snapshots figs/mapd --at 0 40 100
 
 Closing the live window stops live drawing; the episode still runs to the end (recording any video or

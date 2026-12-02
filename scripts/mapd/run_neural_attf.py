@@ -5,8 +5,8 @@ read from the map YAML. run_neural_attf_random.py and
 run_neural_attf_continous.py reuse the helpers defined here.
 
 Usage:
-    python scripts/mapf/run_neural_attf.py [--map path/to/mapd.yaml]
-    python scripts/mapf/run_neural_attf.py --tasks config/tasks.yaml [--agents config/agents.yaml]
+    python scripts/mapd/run_neural_attf.py [--map path/to/mapd.yaml]
+    python scripts/mapd/run_neural_attf.py --tasks config/tasks.yaml [--agents config/agents.yaml]
 
 With ``--tasks`` the fleet and the tasks come from that file (and the agents' bodies from
 ``--agents``; without it: point particles) instead of the map YAML, which still gives the map and
@@ -36,9 +36,6 @@ import numpy as np
 from path_planning.agent import Agent
 from path_planning.common.visualizer.visualizer_2d import Visualizer2D
 from path_planning.multi_agent_planner.mapf_solver import solve_mapd
-from path_planning.tasks.random_tasks import (
-    convert_mapd_tasks,
-)
 from path_planning.tasks import TaskGenerator
 from path_planning.utils.util import (
     _to_native_yaml,
@@ -124,11 +121,11 @@ def _make_map_mapd(map_yaml: str, use_discrete_space: bool, agent_radius: float,
     print(f"roadmap_type: {roadmap_type}")
     map_ = read_graph_sampler_from_yaml(map_yaml, use_discrete_space=use_discrete_space, sweep_backend=sweep_backend)
     mapd = read_mapd_from_yaml(map_yaml)
-    # Inflate obstacles by the agent footprint. NOTE: the ESDF is quantized to grid
-    # steps, so the nearest free cell to an obstacle sits at distance 1.0 — an
-    # inflation radius < 1.0 marks no cells at all. With the +sqrt(2)/2 buffer this
-    # means ``agent_radius`` must be >= ~0.293 for any inflation to appear; a point
-    # agent (agent_radius=0 -> radius 0.707) intentionally inflates nothing.
+    # Inflate obstacles by the agent footprint plus a sqrt(2)/2 buffer. ``inflate_obstacles``
+    # rounds the radius UP to a multiple of sqrt(2) (``expanded_inflation_radius``), so even a
+    # point agent (0 + 0.707 -> 1.414) blocks every cell beside an obstacle, including the 8
+    # diagonal neighbours. ``inflate=False`` skips it (point agents on maps whose endpoints sit
+    # beside obstacles, e.g. Kiva).
     map_.inflate_obstacles(radius=agent_radius + np.sqrt(2) / 2 if inflate else 0.0)
 
     if use_discrete_space:
@@ -197,23 +194,12 @@ def _run_mapd(
     rng = random.Random(seed)
     map_, agents, mapd, nodes, road_map = _make_map_mapd(map_yaml, use_discrete_space, agent_radius,roadmap_type='halton')
 
-    # Convert predefined endpoints/tasks from world coords to the roadmap frame,
-    # keeping each task whole (multi-leg route under one task name).
+    # The predefined tasks (world coords, each a multi-leg route under one task name), released
+    # at their start times in the roadmap frame.
     parking_pts = points_to_roadmap_frame(map_, mapd["non_task_endpoints"])
-    tasks = convert_mapd_tasks(
-        mapd["tasks"], point_fn=lambda p: points_to_roadmap_frame(map_, [p])[0]
-    )
-    n_waypoints = sum(len(t["waypoints"]) for t in tasks)
-    print(f"  {len(agents)} agents | {len(tasks)} tasks ({n_waypoints} waypoints)")
-
-    # Surface pickups/deliveries/parking in the figures/GIF (cosmetic only):
-    # within each task's waypoints, even indices are pickups, odd are deliveries.
-    pickups, deliveries = [], []
-    for t in tasks:
-        wps = t["waypoints"]
-        pickups += list(wps[0::2])
-        deliveries += list(wps[1::2])
-    map_.set_endpoints(pickups=pickups, deliveries=deliveries, parking=parking_pts)
+    tasks = TaskGenerator.from_list([t for t in mapd["tasks"] if len(t.get("waypoints", ())) >= 2])
+    n_waypoints = _show_endpoints(map_, tasks, parking_pts)
+    print(f"  {len(agents)} agents | {tasks.target} tasks ({n_waypoints} waypoints)")
 
     _solve_and_save(
         map_=map_,
@@ -268,7 +254,7 @@ def _run_tasks(
     fleet = {}
     for a in agents:
         fleet[a["type"]] = fleet.get(a["type"], 0) + 1
-    print(f"  {len(agents)} agents {fleet} | {len(generator.pool)} tasks in the pool | mode={generator.mode}"
+    print(f"  {len(agents)} agents {fleet} | {len(generator.task_pool)} tasks in the pool | mode={generator.mode}"
           f" | target={generator.target} | frequency={generator.frequency}")
     map_.set_endpoints(pickups=generator.goal_points(), deliveries=[], parking=parking_pts)
 
@@ -293,6 +279,15 @@ def _run_tasks(
         extra_summary={"map_yaml": map_yaml, "tasks_yaml": tasks_yaml, "agents_yaml": agents_yaml,
                        "task_mode": generator.mode, "agent_types": {a["name"]: a["type"] for a in agents}},
     )
+
+
+def _show_endpoints(map_, generator: TaskGenerator, parking_pts) -> int:
+    """Surface the tasks' pickups / deliveries and the parking in the figures and GIF (cosmetic only);
+    returns the number of task waypoints."""
+    generator.set_map(map_)
+    pickups, deliveries = generator.pickups_deliveries()
+    map_.set_endpoints(pickups=pickups, deliveries=deliveries, parking=parking_pts)
+    return len(pickups) + len(deliveries)
 
 
 def _solve_and_save(
@@ -327,7 +322,8 @@ def _solve_and_save(
     ``velocity`` (0: one time unit per move); ``agent_radius`` 0 and no ``agent``:
     point particles. ``delay_probability`` is the per-step probability that an agent
     is held in place by the MAPD environment. ``tasks``: a list of tasks or a
-    ``TaskGenerator``; agents that carry their own ``"agent"`` keep it.
+    ``TaskGenerator`` (``generate`` / ``from_list`` / ``from_yaml``); agents that carry their own
+    ``"agent"`` keep it.
     ``time_limit``: wall seconds (None: the horizon only).
     """
     config = {
@@ -342,7 +338,7 @@ def _solve_and_save(
         f"(planner: {summary['algo_time']:.2f}s, wall: {summary['runtime']:.2f}s)"
         + (" | COLLISION" if summary["collision"] else "")
     )
-    summary["tasks"] = summary.pop("tasks_created") if isinstance(tasks, TaskGenerator) else tasks
+    summary["tasks"] = summary.pop("tasks_created")
     summary["use_discrete_space"] = use_discrete_space
     if extra_summary:
         summary.update(extra_summary)
@@ -390,7 +386,7 @@ def main():
     # NOTE: agent_radius must stay small relative to the warehouse's width-1
     # corridors. The footprint clearance is 2*agent_radius, so a radius >= 0.5
     # makes two agents on adjacent cells (1.0 apart) mutually blocking and
-    # deadlocks the corridors. 0.293 -> inflation 1.0 (one cell), still passable.
+    # deadlocks the corridors.
     # CLI: `python run_neural_attf.py [--map path/to/mapd.yaml] [--tasks tasks.yaml [--agents agents.yaml]]`
     map_yaml = _map_yaml_from_argv()
     tasks_yaml, agents_yaml = _task_files_from_argv()

@@ -17,11 +17,11 @@ occupies its cell, so the endpoints beside the shelves are usable, as in the ori
 
 ::
 
-    python scripts/mapf/bench_neural_attf_scaling.py --agents 10 20 30 40 50 100 200 300 400 500 \\
+    python scripts/mapd/bench_neural_attf_scaling.py --agents 10 20 30 40 50 100 200 300 400 500 \\
         [--maps kiva|synthetic] [--kiva-file kiva.map] [--tasks-per-agent 2] [--jobs 10] [--time-limit 3600]
 
 Each count runs in its own process (``--jobs`` at a time, single-threaded). Prints a table and writes
-``results.yaml`` (and the maps / task files) to ``--out``.
+``results.yaml`` (and the map files) to ``--out``.
 """
 from __future__ import annotations
 
@@ -40,6 +40,8 @@ _PROJECT_ROOT = os.path.abspath(os.path.join(_HERE, "..", ".."))
 for p in (_PROJECT_ROOT, _HERE):
     if p not in sys.path:
         sys.path.insert(0, p)
+
+from path_planning.tasks import TaskGenerator  # noqa: E402
 
 SHELF = 8          # shelf cells per block
 GAP = 3            # crossing aisle between blocks (only its middle column is usable: see ``warehouse``)
@@ -138,7 +140,7 @@ def kiva_scaled(n_agents: int, density: float):
 
 
 def make_scenario(n: int, args, out: str):
-    """Write the map and tasks files for ``n`` agents; returns their paths and the map facts."""
+    """Write the map file for ``n`` agents; returns its path, the fleet and task stream, and the map facts."""
     rng = random.Random(args.seed + n)
     if args.maps == "kiva":
         if n <= args.kiva_max:
@@ -164,18 +166,12 @@ def make_scenario(n: int, args, out: str):
                         "agents": [], "tasks": []}, f, default_flow_style=None)
     starts = rng.sample(parking, n)
     n_tasks = args.tasks_per_agent * n
-    tasks = {}
-    for i in range(n_tasks):
-        a, b = rng.sample(endpoints, 2)
-        tasks[f"task{i}"] = [c(a), c(b)]
-    tasks_path = os.path.join(out, f"tasks_{n}.yaml")
-    with open(tasks_path, "w") as f:
-        yaml.safe_dump({"agents": [{"start": c(s)} for s in starts], "tasks": tasks, "mode": "singular",
-                        "frequency": 1.0, "per_release": max(1, n // args.release_div), "order": "sequential"},
-                       f, default_flow_style=None)
+    generator = TaskGenerator.generate(n_tasks, 1.0, endpoints=[c(e) for e in endpoints],
+                                       agents=[{"start": c(s)} for s in starts],
+                                       per_release=max(1, n // args.release_div), seed=args.seed + n)
     facts = {"map": args.maps, "width": width, "height": height, "usable_cells": usable, "density": round(n / usable, 4),
              "endpoints": len(endpoints), "parking": len(parking), "tasks": n_tasks}
-    return map_path, tasks_path, facts
+    return map_path, generator, facts
 
 
 def _kiva_free() -> int:
@@ -183,46 +179,22 @@ def _kiva_free() -> int:
     return width * height - len(obstacles)
 
 
-def build_env(map_path, tasks_path, args, inflate: bool):
-    """``(env, policy, obs, infos)``: as ``run_mapd_env.build`` (grid, point particles), but without the
-    obstacle inflation when ``inflate`` is False."""
-    from run_mapd_env import build
-    ns = argparse.Namespace(tasks=tasks_path, agents=None, map=map_path, policy="neural_attf",
-                            collision_mode="hold", delay=0.0, horizon=args.horizon, seed=args.seed, continuous=False)
-    if inflate:
-        env, policy, obs, infos = build(ns)[:4]
-        env.config["observations"] = args.observations
-        obs, infos = env.reset(seed=args.seed)
-        return env, policy, obs, infos
-    from path_planning.envs.mapd import MAPDParallelEnv
-    from path_planning.envs.mapd.policies import NeuralATTFPolicy
-    from path_planning.tasks import TaskGenerator
-    from path_planning.utils.util import (points_to_roadmap_frame, read_graph_sampler_from_yaml, read_mapd_from_yaml,
-                                          set_global_seed)
-    set_global_seed(args.seed)
-    generator = TaskGenerator.from_yaml(tasks_path, None, seed=args.seed)
-    map_ = read_graph_sampler_from_yaml(map_path, use_discrete_space=True)
-    map_.inflate_obstacles(radius=0.0)
-    map_.set_roadmap_config(sample_num=0, num_neighbors=4.0, min_edge_length=0.0, max_edge_length=1.1)
-    map_.set_start([a["start"] for a in generator.agents(map_)])
-    map_.set_goal([])
-    map_.generateRandomNodes(generate_grid_nodes=True, roadmap_type="grid")
-    map_.generate_roadmap("grid")
-    parking = points_to_roadmap_frame(map_, read_mapd_from_yaml(map_path)["non_task_endpoints"])
-    map_.set_endpoints(pickups=generator.goal_points(), deliveries=[], parking=parking)
-    env = MAPDParallelEnv(map_, generator, parking=parking,
-                          config={"horizon": args.horizon, "collision_mode": "hold", "seed": args.seed,
-                                  "observations": args.observations})
-    obs, infos = env.reset(seed=args.seed)
-    policy = NeuralATTFPolicy(map_, env.fleet, parking, heuristic_type="manhattan", low_level="grid")
-    return env, policy, obs, infos
+def build_env(map_path, generator, args, inflate: bool):
+    """``(env, policy, obs, infos)``: ``run_mapd_env.build`` (grid, point particles) with ``generator``,
+    without the obstacle inflation when ``inflate`` is False."""
+    from run_mapd_env import add_scenario_args, build
+    ap = argparse.ArgumentParser()
+    add_scenario_args(ap)
+    ns = ap.parse_args(["--map", map_path, "--horizon", str(args.horizon), "--seed", str(args.seed),
+                        "--observations", args.observations] + ([] if inflate else ["--no-inflate"]))
+    return build(ns, generator)[:4]
 
 
 def run_one(n: int, args) -> dict:
     """One count, in this process: the scenario through the env with Neural-ATTF."""
-    map_path, tasks_path, facts = make_scenario(n, args, args.out)
+    map_path, generator, facts = make_scenario(n, args, args.out)
     t_build = time.perf_counter()
-    env, policy, obs, infos = build_env(map_path, tasks_path, args, inflate=args.maps != "kiva")
+    env, policy, obs, infos = build_env(map_path, generator, args, inflate=args.maps != "kiva")
     build_s = time.perf_counter() - t_build
     act_s = step_s = 0.0
     worst_tick = 0.0

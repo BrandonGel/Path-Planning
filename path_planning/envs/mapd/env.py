@@ -104,7 +104,9 @@ class MAPDParallelEnv(ParallelEnv):
         generator = tasks if isinstance(tasks, TaskGenerator) else TaskGenerator.from_list(tasks)
         if agents is None and not generator.fleet:
             raise ValueError("MAPD env: a list of tasks needs the agents")
-        self._template = copy.deepcopy(generator)
+        self._template = copy.deepcopy(generator)       # (the caller's generator is left as it was)
+        if graph_map is not None:
+            self._template.set_map(graph_map)           # release the tasks in this map's frame
         self._given_agents = None if agents is None else [dict(a) for a in agents]
         self.parking = [tuple(p) for p in (parking or [])]
         if render_mode is not None and render_mode not in self.metadata["render_modes"]:
@@ -390,15 +392,6 @@ class MAPDParallelEnv(ParallelEnv):
             kwargs = {"fps": self.metadata["render_fps"], **self.render_kwargs}
             self._renderer = MAPDRenderer(self, self.render_mode, **kwargs)
         return self._renderer.render()
-
-    def save_animation(self, path: str, **kwargs) -> None:
-        """The executed schedule as an animation (``Visualizer2D.animate``)."""
-        from path_planning.common.visualizer.visualizer_2d import Visualizer2D
-        reach = max((b.reach for b in self.bodies.values() if b is not None), default=0.0)
-        vis = Visualizer2D()
-        vis.animate(path, self.graph_map, {"schedule": self.schedule()}, road_map=kwargs.pop("road_map", None),
-                    radius=kwargs.pop("radius", reach), map_frame=False, **kwargs)
-        vis.close()
 
     def close(self):
         if self._renderer is not None:

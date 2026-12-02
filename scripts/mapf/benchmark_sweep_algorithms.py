@@ -29,10 +29,7 @@ import numpy as np
 
 from path_planning.agent import Agent
 from path_planning.multi_agent_planner.mapf_solver import solve_mapd, solve_mapf
-from path_planning.tasks.random_tasks import (
-    convert_mapd_tasks,
-    gen_mapd_tasks,
-)
+from path_planning.tasks import TaskGenerator
 from path_planning.utils.util import (
     points_to_roadmap_frame,
     read_agents_from_yaml,
@@ -93,20 +90,15 @@ def run_solve_mapf(solver_name: str, backend: str, agent_radius: float, velocity
     }
 
 
-def run_neural_attf(backend: str, agent_radius: float, velocity: float, horizon: int = 400):
-    set_global_seed(42)
-    rng = random.Random(42)
+def run_neural_attf(backend: str, agent_radius: float, velocity: float, horizon: int = 400, seed: int = 42):
+    set_global_seed(seed)
+    rng = random.Random(seed)
     map_, agents, mapd, nodes, road_map = _make_map_mapd(
         MAPD_YAML, use_discrete_space=False, agent_radius=agent_radius,
         register_task_endpoints=True, roadmap_type="prm", sweep_backend=backend,
     )
-    tf = mapd.get("task_freq", 1.0)
-    if isinstance(tf, (list, tuple)):
-        tf = tf[0]
-    tasks = convert_mapd_tasks(
-        gen_mapd_tasks(mapd["start_locations"], mapd["goal_locations"], int(mapd["n_tasks"]), tf, rng=rng),
-        point_fn=lambda p: points_to_roadmap_frame(map_, [p])[0],
-    )
+    tasks = TaskGenerator.generate(int(mapd["n_tasks"]), mapd["task_freq"], start_pairs=mapd["start_locations"],
+                                   goal_pairs=mapd["goal_locations"], seed=seed)
     parking = points_to_roadmap_frame(map_, mapd["non_task_endpoints"])
     if agent_radius > 0:
         agents = [dict(a, agent=Agent.disc(agent_radius, velocity or None)) for a in agents]
@@ -116,7 +108,7 @@ def run_neural_attf(backend: str, agent_radius: float, velocity: float, horizon:
     }, rng=rng)
     return {
         "runtime": float(summary["algo_time"]),
-        "success": summary["completed_tasks"] == len(tasks),
+        "success": summary["completed_tasks"] == tasks.target,
         "sweeps": _sweep_query_count(map_),
         "nodes": len(map_.nodes),
     }

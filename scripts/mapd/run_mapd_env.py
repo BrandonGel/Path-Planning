@@ -24,11 +24,8 @@ from __future__ import annotations
 
 import argparse
 import os
-import random
 import sys
 import time
-
-import yaml
 
 _PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 for p in (_PROJECT_ROOT, os.path.dirname(os.path.abspath(__file__))):
@@ -41,7 +38,8 @@ from path_planning.agent.agent_types import load_agent_types  # noqa: E402
 from path_planning.envs.mapd import MAPDParallelEnv  # noqa: E402
 from path_planning.envs.mapd.policies import GreedyPolicy, NeuralATTFPolicy  # noqa: E402
 from path_planning.tasks import TaskGenerator  # noqa: E402
-from path_planning.utils.util import points_to_roadmap_frame, set_global_seed, write_to_yaml  # noqa: E402
+from path_planning.utils.util import (points_to_roadmap_frame, read_mapd_from_yaml, set_global_seed,  # noqa: E402
+                                      write_to_yaml)
 
 
 def add_scenario_args(ap) -> None:
@@ -63,32 +61,30 @@ def add_scenario_args(ap) -> None:
     ap.add_argument("--horizon", type=int, default=2000)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--continuous", action="store_true", help="continuous roadmap (default: grid)")
+    ap.add_argument("--gif", action="store_true")
+    ap.add_argument("--render", action="store_true", help="show the episode in a live window")
+    ap.add_argument("--out", default="path_planning/maps/2d/mapd_env")
 
 
 def make_generator(args) -> TaskGenerator:
     """The fleet and task stream: ``--tasks`` (and ``--agents``), or the map's agents with ``--random-tasks``."""
-    random_tasks = getattr(args, "random_tasks", None)
     if args.tasks:
-        if random_tasks:
+        if args.random_tasks:
             raise SystemExit("give --tasks or --random-tasks, not both")
         return TaskGenerator.from_yaml(args.tasks, args.agents, seed=args.seed)
-    if not random_tasks:
+    if not args.random_tasks:
         raise SystemExit("give --tasks FILE, or --random-tasks N for a map with task_endpoints and agents")
-    with open(args.map) as f:
-        data = yaml.load(f, Loader=yaml.FullLoader)
-    ends, fleet = data.get("map", {}).get("task_endpoints"), data.get("agents")
+    mapd = read_mapd_from_yaml(args.map)
+    ends, fleet = mapd["task_endpoints"], mapd["agents"]
     if not ends or not fleet:
         raise SystemExit(f"--random-tasks needs map.task_endpoints and agents in {args.map} "
                          "(convert_map_files.py writes them)")
     if args.agents and not args.agent_type:
         raise SystemExit("--random-tasks with --agents needs --agent-type (the map's agents have no type)")
-    rng = random.Random(args.seed)
-    tasks = {f"task{i}": [list(p) for p in rng.sample(ends, 2)] for i in range(random_tasks)}
     agents = [{"name": a["name"], "start": list(a["start"]), **({"type": args.agent_type} if args.agent_type else {})}
               for a in fleet]
-    config = {"agents": agents, "tasks": tasks, "mode": "singular", "frequency": args.task_freq,
-              "per_release": 1, "order": "sequential"}
-    return TaskGenerator(config, load_agent_types(args.agents) if args.agents else None, random.Random(args.seed))
+    return TaskGenerator.generate(args.random_tasks, args.task_freq, endpoints=ends, agents=agents,
+                                  agent_types=load_agent_types(args.agents) if args.agents else None, seed=args.seed)
 
 
 def scenario_tag(args) -> str:
@@ -98,21 +94,22 @@ def scenario_tag(args) -> str:
     return f"{os.path.splitext(os.path.basename(args.map))[0]}_random{args.random_tasks}"
 
 
-def build(args):
-    """``(env, policy, obs, infos, road_map)`` for the scenario in ``args`` (``add_scenario_args``), reset."""
+def build(args, generator: TaskGenerator | None = None):
+    """``(env, policy, obs, infos, road_map)`` for the scenario in ``args`` (``add_scenario_args``), reset.
+    ``generator``: the fleet and task stream (default: ``make_generator(args)``)."""
     set_global_seed(args.seed)
     discrete = not args.continuous
-    generator = make_generator(args)
+    generator = generator or make_generator(args)
     map_, agents, mapd, _, road_map = _make_map_mapd(args.map, discrete, generator.reach(),
                                                      register_task_endpoints=not discrete, generator=generator,
-                                                     inflate=not getattr(args, "no_inflate", False))
+                                                     inflate=not args.no_inflate)
     parking = points_to_roadmap_frame(map_, mapd["non_task_endpoints"])
     map_.set_endpoints(pickups=generator.goal_points(), deliveries=[], parking=parking)
 
     env = MAPDParallelEnv(map_, generator, agents=agents, parking=parking,
                           config={"horizon": args.horizon, "collision_mode": args.collision_mode,
                                   "delay_probability": args.delay, "seed": args.seed,
-                                  "observations": getattr(args, "observations", "full")})
+                                  "observations": args.observations})
     obs, infos = env.reset(seed=args.seed)
     if args.policy == "neural_attf":
         bodied = generator.agent_types is not None
@@ -126,9 +123,6 @@ def build(args):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     add_scenario_args(ap)
-    ap.add_argument("--gif", action="store_true")
-    ap.add_argument("--render", action="store_true", help="show the episode in a live window")
-    ap.add_argument("--out", default="path_planning/maps/2d/mapd_env")
     args = ap.parse_args(argv)
 
     env, policy, obs, infos, _ = build(args)

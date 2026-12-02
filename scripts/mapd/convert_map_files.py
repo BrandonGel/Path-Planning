@@ -3,7 +3,7 @@
 
 ::
 
-    python scripts/mapf/convert_map_files.py path_planning/maps/kiva/*.map path_planning/maps/mapf_benchmarks/*.map
+    python scripts/mapd/convert_map_files.py path_planning/maps/kiva_map/*.map path_planning/maps/mapf_map/*.map
 
 Each ``X.map`` becomes ``X.yaml`` next to it (``--out DIR`` to write elsewhere). Two formats are read:
 
@@ -35,7 +35,7 @@ FREE_OCTILE = set(".GS")
 
 
 def read_map_file(path: str) -> dict:
-    """``{"format", "rows", "header", "cells": {"@": [...], "e": [...], "r": [...]}}``; cells as
+    """``{"format", "width", "height", "header", "cells": {"@": [...], "e": [...], "r": [...]}}``; cells as
     ``(col, row)`` with row 0 the file's top line."""
     with open(path) as f:
         lines = [line.rstrip("\r\n") for line in f]
@@ -87,12 +87,13 @@ def to_yaml_dict(parsed: dict, source: str) -> dict:
     }
 
 
-def convert(path: str, out_dir: str | None = None) -> str:
+def convert(path: str, out_dir: str | None = None) -> tuple:
+    """``(output path, the YAML data)``."""
     data = to_yaml_dict(read_map_file(path), path)
     out = os.path.join(out_dir or os.path.dirname(path), os.path.splitext(os.path.basename(path))[0] + ".yaml")
     with open(out, "w") as f:
         yaml.safe_dump(data, f, default_flow_style=None, sort_keys=False)
-    return out
+    return out, data
 
 
 def main(argv=None):
@@ -103,8 +104,7 @@ def main(argv=None):
     if args.out:
         os.makedirs(args.out, exist_ok=True)
     for path in args.maps:
-        out = convert(path, args.out)
-        m = yaml.safe_load(open(out))
+        out, m = convert(path, args.out)
         print(f"{out}: {m['map']['dimensions'][0]}x{m['map']['dimensions'][1]}, {len(m['map']['obstacles'])} obstacles, "
               f"{len(m['map']['task_endpoints'])} task endpoints, {len(m['map']['non_task_endpoints'])} homes, "
               f"{len(m['agents'])} agents")

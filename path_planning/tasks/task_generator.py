@@ -31,7 +31,11 @@ Coordinates are world coordinates, as in the map files.
 A one-shot solver (``solve_mapf``) takes ``mapf_agents``: assignments with one goal each. The lifelong
 planner (``solve_mapd``, Neural-ATTF) takes ``agents`` and the generator itself as its task stream
 (``release`` / ``finished``).
+
+Without a file: ``TaskGenerator.generate`` draws random tasks (between task endpoints, or from a MAPD
+map's start / goal location pairs), and ``TaskGenerator.from_list`` replays tasks made beforehand.
 """
+import bisect
 import math
 import random
 
@@ -73,7 +77,7 @@ class TaskGenerator:
         self.agent_types = dict(agent_types) if agent_types else None
         self.rng = rng or random.Random(0)
         self.fleet = self._fleet(config.get("agents"))
-        self.pool = self._pool(config.get("tasks"))
+        self.task_pool = self._task_pool(config.get("tasks"))
 
         self.mode = config.get("mode", "singular")
         if self.mode not in MODES:
@@ -95,11 +99,11 @@ class TaskGenerator:
         self.per_release = int(config.get("per_release", 1))
         if self.per_release < 1:
             raise ValueError(f"tasks: per_release must be >= 1, got {self.per_release!r}")
-        if self.mode != "singular" and not self.pool:
+        if self.mode != "singular" and not self.task_pool:
             raise ValueError(f"tasks: mode {self.mode!r} needs tasks (under `tasks`, or goals on the agents)")
 
         # How many tasks finish the run (None: never) and how many are created in all (None: no end).
-        self.target = {"singular": len(self.pool), "repeated": len(self.pool) * (self.count or 0),
+        self.target = {"singular": len(self.task_pool), "repeated": len(self.task_pool) * (self.count or 0),
                        "achieved": self.count, "endless": None}[self.mode]
         self._supply = None if self.mode == "endless" or (self.mode == "achieved" and self.frequency) else self.target
         self.released = 0                    # tasks created so far
@@ -117,16 +121,68 @@ class TaskGenerator:
         return cls(config, load_agent_types(agents_path) if agents_path else None, random.Random(seed))
 
     @classmethod
-    def from_list(cls, tasks: list) -> "TaskGenerator":
-        """A stream over tasks made beforehand (``task_name``, ``start_time`` and ``waypoints``, in the
-        roadmap frame): each is released at its ``start_time`` and the run is finished when all are done."""
-        stream = cls({})
-        stream._fixed = sorted((dict(task) for task in tasks), key=lambda task: int(task["start_time"]))
-        stream.target = stream._supply = len(stream._fixed)
+    def generate(cls, n_tasks: int, frequency: float, *, endpoints=None, start_pairs=None, goal_pairs=None,
+                 agents=None, agent_types: dict | None = None, per_release: int = 1, distribution: str = "uniform",
+                 seed: int = 0) -> "TaskGenerator":
+        """``n_tasks`` random tasks (``task0``, ``task1``, ...), in world coordinates, drawn from either
+
+        - ``endpoints``: a pickup and a different delivery point each, or
+        - ``start_pairs`` / ``goal_pairs`` (a MAPD map's ``start_locations`` / ``goal_locations``, pairs of
+          points): one pair of each, visited ``start[0] -> goal[0] -> goal[1] -> start[1]``.
+
+        They are released in that order, ``frequency`` releases per time unit of ``per_release`` tasks
+        (``distribution="poisson"``: one task at a time, exponential gaps of mean ``1 / frequency``), and
+        the run is finished when all are done. ``agents``: the fleet as in a tasks file (a number,
+        ``{type: number}`` or a list of agents; None: the caller gives the env its agents);
+        ``agent_types`` as for ``__init__``; ``seed`` seeds the draws (and the starts not given)."""
+        if (endpoints is None) == (start_pairs is None and goal_pairs is None):
+            raise ValueError("generate: give endpoints, or start_pairs and goal_pairs")
+        if endpoints is None and (not start_pairs or not goal_pairs):
+            raise ValueError("generate: start_pairs and goal_pairs must both be non-empty")
+        if endpoints is not None and len(endpoints) < 2:
+            raise ValueError(f"generate: need at least 2 endpoints, got {len(endpoints)}")
+        if distribution not in ("uniform", "poisson"):
+            raise ValueError(f"generate: distribution must be 'uniform' or 'poisson', got {distribution!r}")
+        if n_tasks < 1:
+            raise ValueError(f"generate: n_tasks must be >= 1, got {n_tasks!r}")
+        rng = random.Random(seed)
+        points = list(endpoints) if endpoints is not None else None
+
+        def draw():
+            if points is not None:
+                return rng.sample(points, 2)
+            goal, start = rng.choice(goal_pairs), rng.choice(start_pairs)
+            return [start[0], goal[0], goal[1], start[1]]
+
+        config = {"tasks": {f"task{i}": [list(p) for p in draw()] for i in range(n_tasks)}, "mode": "singular",
+                  "frequency": frequency, "per_release": per_release, "order": "sequential"}
+        if agents is not None:
+            config["agents"] = agents
+        stream = cls(config, agent_types, rng)
+        if distribution == "poisson":
+            arrival, stream._times = 0.0, []
+            for _ in range(n_tasks):
+                arrival += rng.expovariate(frequency)
+                stream._times.append(arrival)
         return stream
 
-    _fixed = None                            # (from_list) the tasks, by start time
+    @classmethod
+    def from_list(cls, tasks: list) -> "TaskGenerator":
+        """A stream over tasks made beforehand (``task_name``, ``start_time`` and ``waypoints``, in world
+        coordinates or already in the roadmap frame; optionally ``types`` or ``agent``): each is released
+        at its ``start_time`` and the run is finished when all are done."""
+        stream = cls({})
+        ordered = sorted(tasks, key=lambda task: int(task["start_time"]))
+        stream.task_pool = [{"name": str(task["task_name"]),
+                             "goals": [tuple(float(c) for c in p) for p in task["waypoints"]],
+                             "types": task.get("types"), "agent": task.get("agent")} for task in ordered]
+        stream._times = [int(task["start_time"]) for task in ordered]
+        stream.target = stream._supply = len(stream.task_pool)
+        return stream
 
+    _times = None                            # (generate poisson / from_list) each pool task's release time, in order
+
+    # Get Agent Fleet
     def _fleet(self, spec) -> list:
         """The agents as ``{name, type, [start], [goals], [yaw], [pitch]}``."""
         types = self.agent_types
@@ -145,64 +201,92 @@ class TaskGenerator:
             raise ValueError(f"tasks: agents must be a number, {{type: number}} or a list of agents, got {spec!r}")
         fleet, names = [], set()
         for k, entry in enumerate(entries):
+            # Check for unknown keys -> error
             unknown = set(entry) - AGENT_KEYS
             if unknown:
                 raise ValueError(f"tasks: agent {k} has unknown keys {sorted(unknown)} (known: {sorted(AGENT_KEYS)})")
+
+            # Check for duplicate names -> error
             name = str(entry.get("name", f"agent{k}"))
             if name in names:
                 raise ValueError(f"tasks: two agents are called {name!r}")
             names.add(name)
+
+            # Check for agent type (None or Nonexistent) -> error
             kind = entry.get("type")
             if types is None and kind is not None:
                 raise ValueError(f"tasks: agent {name!r} has type {kind!r} but no agent types were given (agents.yaml)")
             if types is not None and kind not in types:
                 raise ValueError(f"tasks: agent {name!r} has type {kind!r}; the agent types are {sorted(types)}")
+
+            # Goals: goal (one point) or goals (a sequence), not both
             agent = {"name": name, "type": kind}
             if "goal" in entry and "goals" in entry:
                 raise ValueError(f"tasks: agent {name!r} has both goal and goals")
             if "goal" in entry or "goals" in entry:
                 agent["goals"] = _goals(entry.get("goal", entry.get("goals")), f"tasks: agent {name!r}")
+
+            # Check for start (not a point) -> error
             if "start" in entry:
                 if not _is_point(entry["start"]):
                     raise ValueError(f"tasks: agent {name!r} start must be a point, got {entry['start']!r}")
                 agent["start"] = tuple(float(v) for v in entry["start"])
+
+            # Update agents/fleet
             agent.update({key: entry[key] for key in ("yaw", "pitch") if key in entry})
             fleet.append(agent)
         if not fleet:
             raise ValueError("tasks: no agents")
         return fleet
 
-    def _pool(self, spec) -> list:
+    def _task_pool(self, spec) -> list:
         """The tasks as ``{name, goals, types (None: any), agent (None: any)}``: the agents' own goals,
         then the ``tasks`` entries."""
-        pool = [{"name": f"{agent['name']}_task", "goals": agent["goals"], "types": None, "agent": agent["name"]}
+
+        # Get the agent assigned tasks
+        task_pool = [{"name": f"{agent['name']}_task", "goals": agent["goals"], "types": None, "agent": agent["name"]}
                 for agent in self.fleet if "goals" in agent]
         if spec is None:
-            return pool
+            return task_pool
+
+        # The tasks spec must be a non-empty dict
         if not isinstance(spec, dict) or not spec:
             raise ValueError(f"tasks: tasks must be {{name: goal(s)}}, got {spec!r}")
+
         fleet_types = {agent["type"] for agent in self.fleet}
         for name, entry in spec.items():
             where = f"tasks: task {name!r}"
             allowed = None
+
+            # Long form {goal(s), types}; otherwise the short form (the goals)
             if isinstance(entry, dict):
+                # Check for unknown keys -> error
                 unknown = set(entry) - {"goal", "goals", "types"}
                 if unknown or ("goal" in entry) == ("goals" in entry):
                     raise ValueError(f"{where} takes goal or goals, and optionally types; got {sorted(entry)}")
+
+                # The goals, and the agent types allowed to take the task (None: any)
                 goals = _goals(entry.get("goal", entry.get("goals")), where)
                 if entry.get("types") is not None:
+                    # Get the allowed types
                     allowed = [entry["types"]] if isinstance(entry["types"], str) else list(entry["types"])
+
+                    # Types named, but no agent types loaded -> error
                     if self.agent_types is None:
                         raise ValueError(f"{where} names types {allowed} but no agent types were given (agents.yaml)")
+
+                    # Check for missing allowed types not found in self.agent_types -> error
                     missing = [kind for kind in allowed if kind not in self.agent_types]
                     if missing:
                         raise ValueError(f"{where}: unknown types {missing}; the agent types are {sorted(self.agent_types)}")
+
+                    # Check for tasks with no compatible agent types in the fleet -> error
                     if not fleet_types & set(allowed):
                         raise ValueError(f"{where} is for {allowed}, but the fleet has only {sorted(fleet_types)}")
             else:
                 goals = _goals(entry, where)
-            pool.append({"name": str(name), "goals": goals, "types": allowed, "agent": None})
-        return pool
+            task_pool.append({"name": str(name), "goals": goals, "types": allowed, "agent": None})
+        return task_pool
 
     # ------------------------------------------------------------------ the fleet
     def agents(self, graph_map) -> list:
@@ -213,7 +297,7 @@ class TaskGenerator:
         map or inside an obstacle is an error. Also sets the frame the tasks are released in."""
         if self._placed is not None:
             return [dict(agent) for agent in self._placed]
-        self._to_frame = lambda points: points_to_roadmap_frame(graph_map, points)
+        self.set_map(graph_map)
         placed = []
         for entry in self.fleet:
             agent = {"name": entry["name"], "type": entry["type"]}
@@ -225,7 +309,7 @@ class TaskGenerator:
             placed.append(agent)
         # (checked in world coordinates: on a grid, a point off the map would be moved to its border cell)
         for what, points in ([(f"the start of agent {entry['name']!r}", [entry["start"]]) for entry in self.fleet if "start" in entry]
-                             + [(f"a goal of task {task['name']!r}", task["goals"]) for task in self.pool]):
+                             + [(f"a goal of task {task['name']!r}", task["goals"]) for task in self.task_pool]):
             for p, placed_p in zip(points, self._to_frame(points)):
                 if not all(lo <= c <= hi for c, (lo, hi) in zip(p, graph_map.bounds)):
                     raise ValueError(f"tasks: {what} is outside the map: {p}")
@@ -240,7 +324,7 @@ class TaskGenerator:
         agent listed with exactly one goal, no ``tasks`` and the ``singular`` mode."""
         if self.mode != "singular" or self.frequency is not None:
             raise ValueError(f"tasks: mode {self.mode!r} / a frequency: {ONE_SHOT}")
-        if any(task["agent"] is None for task in self.pool):
+        if any(task["agent"] is None for task in self.task_pool):
             raise ValueError(f"tasks: a pool of tasks: {ONE_SHOT}")
         agents = self.agents(graph_map)
         for agent, entry in zip(agents, self.fleet):
@@ -249,9 +333,25 @@ class TaskGenerator:
             agent["goal"] = self._to_frame(entry["goals"])[0]
         return agents
 
+    def set_map(self, graph_map) -> None:
+        """Release the tasks in ``graph_map``'s roadmap frame (``agents`` does this; call it when the
+        fleet is placed elsewhere). Snapping is idempotent, so tasks already in that frame are kept."""
+        # (a closure, not an attribute: copying the generator must not copy the map)
+        self._to_frame = lambda points: points_to_roadmap_frame(graph_map, points)
+
     def goal_points(self) -> list:
         """Every goal of every task, in the frame the tasks are released in (see ``agents``)."""
-        return list(dict.fromkeys(goal for task in self.pool for goal in self._to_frame(task["goals"])))
+        return list(dict.fromkeys(goal for task in self.task_pool for goal in self._to_frame(task["goals"])))
+
+    def pickups_deliveries(self) -> tuple:
+        """``(pickups, deliveries)``: within each task's goals, in the release frame, the even-indexed
+        ones and the odd-indexed ones (for drawing)."""
+        pickups, deliveries = [], []
+        for task in self.task_pool:
+            goals = self._to_frame(task["goals"])
+            pickups += goals[0::2]
+            deliveries += goals[1::2]
+        return pickups, deliveries
 
     def reach(self, name=None) -> float:
         """An agent's bounding radius + clearance (no name: the largest; 0 for point particles)."""
@@ -268,7 +368,7 @@ class TaskGenerator:
         largest = self.reach()
         # (position, reach) of what a new start has to stay clear of: the given starts and every goal.
         taken = [(agent["start"], self.reach(agent["name"])) for agent in placed if "start" in agent]
-        taken += [(goal, largest) for task in self.pool for goal in self._to_frame(task["goals"])]
+        taken += [(goal, largest) for task in self.task_pool for goal in self._to_frame(task["goals"])]
         nodes = [tuple(float(c) for c in node.current) for node in getattr(graph_map, "nodes", None) or []]
         if nodes:
             candidates = [p for p in nodes if not graph_map.in_collision(p)]
@@ -290,15 +390,17 @@ class TaskGenerator:
 
     # ------------------------------------------------------------------ the task stream
     def _draw(self) -> dict:
-        """The next pool entry: pass after pass over the pool, in order or shuffled (``order``)."""
+        """The next task pool entry: pass after pass over the pool, in order or shuffled (``order``)."""
         if not self._round:
-            self._round = list(self.pool)
+            self._round = list(self.task_pool)
             if self.order == "random":
                 self.rng.shuffle(self._round)
         return self._round.pop(0)
 
     def _due(self, t) -> int:
         """How many tasks are to exist by time ``t``."""
+        if self._times is not None:
+            return bisect.bisect_right(self._times, t)
         if self.frequency is None:
             return self._supply
         due = (int(math.floor(t * self.frequency + 1e-9)) + 1) * self.per_release     # a release at t = 0, then every 1 / frequency
@@ -308,17 +410,10 @@ class TaskGenerator:
         """The tasks created at time ``t`` (call it with every time step, in order): dicts with
         ``task_name``, ``start_time`` and ``waypoints`` (the goals, in the roadmap frame), and, when the
         task is limited, ``types`` (the agent types that may take it) or ``agent`` (the one agent)."""
-        if self._fixed is not None:
-            out = []
-            while self.released < len(self._fixed) and int(self._fixed[self.released]["start_time"]) <= t:
-                out.append(self._fixed[self.released])
-                self.released += 1
-            self.created += out
-            return out
         out = []
         while self.released < self._due(t):
             entry = self._draw()
-            turn = self.released // len(self.pool)           # which pass over the pool this is
+            turn = self.released // len(self.task_pool)      # which pass over the task pool this is
             task = {"task_name": entry["name"] if self.mode == "singular" else f"{entry['name']}#{turn + 1}",
                     "start_time": t, "waypoints": self._to_frame(entry["goals"])}
             if entry["types"] is not None:
