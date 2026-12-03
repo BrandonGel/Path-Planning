@@ -202,6 +202,117 @@ def edge_windows(start, vel, r, tdur, a_pos, b_pos, end_lo, end_hi):
     return tau_start, tau_end, hit
 
 
+# ---------------------------------------------------------------------------
+# Exact departure windows (two discs, both timed)
+# ---------------------------------------------------------------------------
+
+@njit(cache=True, inline="always")
+def _gap2(cc, aa, oo, ov, ca, co, R2, s, u):
+    """``|c + u * va - s * vo|^2 - R2`` from the dot products."""
+    return cc + u * u * aa + s * s * oo + 2.0 * u * ca - 2.0 * s * co - 2.0 * s * u * ov - R2
+
+
+@njit(cache=True, inline="always")
+def _take(s, u, tau, m, lo, hi):
+    """``(lo, hi)`` widened by ``s - u`` if ``(s, u)`` is on the rectangle ``[0, tau] x [0, m]``."""
+    if s >= -1e-12 and s <= tau + 1e-12 and u >= -1e-12 and u <= m + 1e-12:
+        d = s - u
+        if d < lo:
+            lo = d
+        if d > hi:
+            hi = d
+    return lo, hi
+
+
+@njit(cache=True, inline="always")
+def _departure_row(A, vo, tau, U, va, m, R, i):
+    """Row ``i`` of ``move_departure_windows``: ``(lo, hi)``, ``lo > hi`` when the two never meet."""
+    cc = aa = oo = ov = ca = co = 0.0
+    for d in range(A.shape[1]):
+        c = U[i, d] - A[i, d]
+        cc += c * c
+        aa += va[i, d] * va[i, d]
+        oo += vo[i, d] * vo[i, d]
+        ov += va[i, d] * vo[i, d]
+        ca += c * va[i, d]
+        co += c * vo[i, d]
+    R2 = R * R - 1e-10
+    lo, hi = np.inf, -np.inf
+    for s in (0.0, tau):
+        k = _gap2(cc, aa, oo, ov, ca, co, R2, s, 0.0)
+        if k < 0.0:                                              # corners inside
+            lo, hi = _take(s, 0.0, tau, m, lo, hi)
+        if _gap2(cc, aa, oo, ov, ca, co, R2, s, m) < 0.0:
+            lo, hi = _take(s, m, tau, m, lo, hi)
+        b = ca - s * ov                                          # the sides s = 0, tau: aa u^2 + 2 b u + k = 0
+        disc = b * b - aa * k
+        if disc > 0.0 and aa > 0.0:
+            q = np.sqrt(disc)
+            lo, hi = _take(s, (-b - q) / aa, tau, m, lo, hi)
+            lo, hi = _take(s, (-b + q) / aa, tau, m, lo, hi)
+    for u in (0.0, m):                                           # the sides u = 0, m: oo s^2 + 2 b s + k = 0
+        b = -(co + u * ov)
+        disc = b * b - oo * _gap2(cc, aa, oo, ov, ca, co, R2, 0.0, u)
+        if disc > 0.0 and oo > 0.0:
+            q = np.sqrt(disc)
+            lo, hi = _take((-b - q) / oo, u, tau, m, lo, hi)
+            lo, hi = _take((-b + q) / oo, u, tau, m, lo, hi)
+    # where s - u is extreme on {gap < R}: an ellipse about (s0, u0) unless the two run parallel
+    det = oo * aa - ov * ov
+    if det > 1e-12 * max(oo * aa, 1e-300):
+        s0, u0 = (aa * co - ov * ca) / det, (ov * co - oo * ca) / det
+        room = -_gap2(cc, aa, oo, ov, ca, co, R2, s0, u0)        # R^2 less the closest approach (0 in 2D)
+        if room > 0.0:
+            step = np.sqrt(room * det / max(aa - 2.0 * ov + oo, 1e-300))
+            hs, hu = step * (aa - ov) / det, step * (ov - oo) / det
+            lo, hi = _take(s0 - hs, u0 - hu, tau, m, lo, hi)
+            lo, hi = _take(s0 + hs, u0 + hu, tau, m, lo, hi)
+    return lo, hi
+
+
+@njit(cache=True)
+def _departure_rows_serial(A, vo, tau, U, va, m, R, lo, hi):
+    for i in range(A.shape[0]):
+        lo[i], hi[i] = _departure_row(A, vo, tau[i], U, va, m[i], R[i], i)
+
+
+@njit(cache=True, parallel=True)
+def _departure_rows_parallel(A, vo, tau, U, va, m, R, lo, hi):
+    for i in prange(A.shape[0]):
+        lo[i], hi[i] = _departure_row(A, vo, tau[i], U, va, m[i], R[i], i)
+
+
+def move_departure_windows(A, vo, tau_o, U, va, m, R):
+    """Per row, the start offsets at which a disc moving along one segment meets a disc moving along
+    another: ``(lo, hi, hit)``. The obstacle is at ``A + s * vo`` for ``s`` in ``[0, tau_o]``; the agent
+    leaves ``U`` at ``delta`` (after the obstacle's start) and is at ``U + (s - delta) * va`` for ``m``. They
+    come strictly within ``R`` of each other, while both are under way, exactly for ``delta`` in
+    ``(lo, hi)``. (CPLP's edge-edge unsafe interval, for any two speeds.)
+
+    With ``u = s - delta`` (the agent's own clock) the gap is ``c + u * va - s * vo``, ``c = U - A``, on the
+    rectangle ``[0, tau_o] x [0, m]``; where it is below ``R`` is convex, so ``delta = s - u`` there is one
+    interval. Its ends are among: the rectangle's corners inside, the roots along its four sides, and the
+    two points where ``s - u`` is extreme on the whole (unbounded) set. Compiled, row by row
+    (``_departure_row``); large batches run in parallel."""
+    A, vo, U, va = (np.ascontiguousarray(x, dtype=float) for x in (A, vo, U, va))
+    n = len(A)
+    tau_o, m, R = (np.ascontiguousarray(np.broadcast_to(np.asarray(x, dtype=float), (n,))) for x in (tau_o, m, R))
+    lo, hi = np.empty(n), np.empty(n)
+    (_departure_rows_parallel if n >= 20000 else _departure_rows_serial)(A, vo, tau_o, U, va, m, R, lo, hi)
+    hit = hi > lo + 1e-12
+    return np.where(hit, lo, 0.0), np.where(hit, hi, 0.0), hit
+
+
+def wait_departure_windows(P, U, va, m, R):
+    """Per row, when a disc that leaves ``U`` at 0 and moves ``U + t * va`` for ``m`` is strictly within
+    ``R`` of a disc standing at ``P``: ``(a, b, hit)``. Something standing there over ``[t1, t2]`` rules
+    out departures in ``(t1 - b, t2 - a)``."""
+    n = len(P)
+    return vertex_windows(np.asarray(U, dtype=float) - np.asarray(P, dtype=float), np.asarray(va, dtype=float),
+                          np.broadcast_to(np.asarray(R, dtype=float), (n,)),
+                          np.broadcast_to(np.asarray(m, dtype=float), (n,)))
+
+
 def _agent_values(x, n: int, check, none_value: float) -> np.ndarray:
     """``x`` (one value or one per agent) as a float array, validated by ``check``; None -> ``none_value``."""
     conv = lambda v: none_value if v is None else float(check(v))

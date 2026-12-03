@@ -65,6 +65,10 @@ def add_scenario_args(ap) -> None:
     cp.add_argument("--cplp-speed", type=float, default=None, help="speed of point agents (default 1; bodies: theirs)")
     cp.add_argument("--cplp-delta", type=float, default=None,
                     help="how far ahead plans start (default max(N^1.5, 100) / 1000, as the original)")
+    ap.add_argument("--preprocess-disk-collision", nargs="?", const="sweep", default=None, choices=("sweep", "exact"),
+                    help="sweep the roadmap once for the fleet (equal disc bodies) before planning, as CPLP "
+                         "preprocesses its graph; the plans are the same. 'exact': also the exact pairwise "
+                         "intervals, which the SIPP low level then plans with (plans change: fewer waits)")
     tp = ap.add_argument_group("token_passing (Lodz97's TP / k-TP / p-TP; point agents, grid)")
     tp.add_argument("--k", type=int, default=0, help="k-TP: paths robust to k delays")
     tp.add_argument("--p-max", type=float, default=1.0, help="p-TP: largest conflict probability allowed")
@@ -136,6 +140,13 @@ def build(args, generator: TaskGenerator | None = None):
                                   "n_delays_per_agent": args.n_delays_per_agent, "delay_interval": args.delay_interval,
                                   "observations": args.observations})
     obs, infos = env.reset(seed=args.seed)
+    if args.preprocess_disk_collision:
+        try:
+            table = map_.preprocess_disk_collision([a.get("agent") for a in env.fleet],
+                                                   exact=args.preprocess_disk_collision == "exact")
+        except ValueError as error:
+            raise SystemExit(f"--preprocess-disk-collision: {error} (--agents / --agent-type)")
+        print(f"preprocess_disk_collision: {table} in {table.build_time:.2f} s, {table.nbytes / 1e6:.1f} MB")
     if args.policy == "neural_attf":
         bodied = generator.agent_types is not None
         guidance = {}
@@ -147,7 +158,8 @@ def build(args, generator: TaskGenerator | None = None):
             encoder, device = load_encoder(args.encoder)
             guidance = {"encoder": encoder, "device": device, "grid_overlay": GridOverlay(map_)}
         policy = NeuralATTFPolicy(map_, env.fleet, parking, heuristic_type="manhattan" if discrete else "euclidean",
-                                  low_level="sipp" if bodied else "grid", **guidance)
+                                  low_level="sipp" if bodied else "grid",
+                                  exact_edges=args.preprocess_disk_collision == "exact", **guidance)
     elif args.policy == "token_passing":
         if generator.agent_types is not None:
             raise SystemExit("--policy token_passing plans point agents only (leave out --agents)")

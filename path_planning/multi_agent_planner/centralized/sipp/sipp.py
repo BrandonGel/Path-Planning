@@ -44,7 +44,7 @@ class SippPlanner:
                  heuristic_type: str = 'manhattan', time_limit: float | None = None, max_iterations: int | None = None,
                  verbose: bool = False, sipp_max_iterations: int = 10000, obstacle_horizon: float | dict | None = None,
                  require_goal_safe_forever: bool = True, goal_safe_until=None,
-                 exact_vertices: bool = False, use_numba: bool = True):
+                 exact_vertices: bool = False, use_numba: bool = True, exact_edges: bool = False):
         self.graph_map = graph_map
         self.agents = agents
         self.dynamic_obstacles = dynamic_obstacles or {}
@@ -66,6 +66,9 @@ class SippPlanner:
         # Agents that are not balls: exact safe intervals per arrival heading at vertices (False: the bounding
         # ball, faster and more cautious).
         self.exact_vertices = exact_vertices
+        # Disc agents: an edge is ruled out only for the starts at which the two discs would really meet
+        # (CPLP's pairwise intervals; see SippGraph). False: whenever anything covers any part of the edge.
+        self.exact_edges = bool(exact_edges)
         # Agents with bodies: run the low-level search compiled (fast_search). Same plans; False keeps the
         # Python search (also used with ``goal_safe_until``, which it calls back into).
         self.use_numba = use_numba
@@ -98,7 +101,7 @@ class SippPlanner:
         graph = self._tables.get(key)
         if graph is None:
             graph = self._tables[key] = SippGraph(self.graph_map, self.dynamic_obstacles, body, self.obstacle_horizon,
-                                                  self.exact_vertices)
+                                                  self.exact_vertices, self.exact_edges)
         for other, other_body, plan, costs in self._committed[self._applied.get(key, 0):]:
             graph.update_intervals([plan], [costs], [other], [other_body], [self.start_ori[other]])
         self._applied[key] = len(self._committed)
@@ -209,13 +212,15 @@ class SippPlanner:
             # When the agent may start along the edge: from now until it has to leave, less the times
             # it would be on the edge while something covers it (on the edge during [d, d + m_time],
             # so an unsafe window [t1, t2] rules out departures in [t1 - m_time, t2]). The same for
-            # every safe interval of the next vertex, so worked out once per edge.
+            # every safe interval of the next vertex, so worked out once per edge. With exact_edges the
+            # windows already are the starts ruled out.
             unsafe = edge.get_unsafe_intervals(now, end_t) if edge else ()
             if unsafe:
+                shift = 0.0 if graph.exact_edges else m_time
                 departures = SippNode()
                 departures.interval_list = [(now, leave_by)]
                 for t1_unsafe, t2_unsafe in unsafe:
-                    departures.split_interval(t1_unsafe - m_time, t2_unsafe)
+                    departures.split_interval(t1_unsafe - shift, t2_unsafe)
                 departures = [w for w in departures.interval_list if w[0] <= leave_by and w[1] >= now]
             else:
                 departures = [(now, leave_by)]
@@ -467,7 +472,8 @@ class SippPlanner:
         goal_t = np.zeros(1)
         limit = int(min(self.sipp_max_iterations, 2 ** 62))
         while True:
-            status = F.search_chunk(*data, h, gv, self.require_goal_safe_forever, graph.oriented, index,
+            status = F.search_chunk(*data, h, gv, self.require_goal_safe_forever, graph.oriented,
+                                    graph.exact_edges, index,
                                     S["st_v"], S["st_lo"], S["st_hi"], S["g"], S["closed"], S["parent"], S["parent_t"],
                                     S["act_w"], S["act_m"], S["hf"], S["hc"], S["hs"], S["ht"], ar_head, S["ar_next"],
                                     S["ar_g"], S["ar_e"], S["ar_alive"], meta, limit, 20000, need, goal_t)

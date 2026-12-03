@@ -53,6 +53,29 @@ def config_agent(mapf_solver_config: dict, mapf_solver_name: str):
     return body
 
 
+def preprocess_disks(map_, agents: list, mapf_solver_config: dict):
+    """The config's ``preprocess_disk_collision`` option: sweep the roadmap once for the fleet before
+    planning (``GraphSampler.preprocess_disk_collision``, as CPLP preprocesses its graph), so the planner
+    looks its roadmap moves and waits up. Plans are the same with it on or off. The fleet must be equal
+    discs (one radius, clearance and speed). Returns the build time in seconds (None: option off).
+
+    ``"exact"`` instead of True: the table also holds CPLP's pairwise intervals (exactly when two discs on
+    two moves meet), and SIPP and Neural-ATTF's SIPP low level plan with them (:func:`exact_edges`). Plans
+    then differ: an edge is no longer closed whenever another disc is near any part of it."""
+    mode = mapf_solver_config.get("preprocess_disk_collision")
+    if not mode:
+        return None
+    if mode is not True and mode != "exact":
+        raise ValueError(f"preprocess_disk_collision must be True or 'exact', got {mode!r}")
+    return map_.preprocess_disk_collision([a.get("agent") for a in agents], exact=mode == "exact").build_time
+
+
+def exact_edges(mapf_solver_config: dict) -> bool:
+    """Whether SIPP plans disc agents with exact pairwise intervals: ``sipp_exact_edges``, or
+    ``preprocess_disk_collision: "exact"`` (which also precomputes them)."""
+    return bool(mapf_solver_config.get("sipp_exact_edges")) or mapf_solver_config.get("preprocess_disk_collision") == "exact"
+
+
 def with_bodies(agents: list, mapf_solver_config: dict, mapf_solver_name: str) -> list:
     """``agents`` with the config's body (:func:`config_agent`) added to every dict without an ``"agent"``,
     for the solvers that take bodies; unchanged otherwise."""
@@ -166,6 +189,7 @@ def solve_mapf(map_, agents,mapf_solver_config:dict) -> Tuple[dict, float]:
     # The body goes in each agent's dict (agent dicts may carry their own); see config_agent.
     agents_rt = with_bodies(agents_rt, mapf_solver_config, mapf_solver_name)
     bodies = _bodies_of(agents_rt)
+    preprocess_time = preprocess_disks(map_, agents_rt, mapf_solver_config)
 
     if mapf_solver_name in ('cbs', 'icbs'):
         env = (Environment if mapf_solver_name == 'cbs' else IEnvironment)(
@@ -209,7 +233,8 @@ def solve_mapf(map_, agents,mapf_solver_config:dict) -> Tuple[dict, float]:
         dynamic_obstacles = dict()
         sipp_planner = SippPlanner(map_, agents_rt, dynamic_obstacles=dynamic_obstacles, heuristic_type=heuristic_type,
                                    time_limit=time_limit, max_iterations=max_iterations,
-                                   exact_vertices=bool(mapf_solver_config.get("sipp_exact_vertices", False)))
+                                   exact_vertices=bool(mapf_solver_config.get("sipp_exact_vertices", False)),
+                                   exact_edges=exact_edges(mapf_solver_config))
         solution,solution_info = sipp_planner.compute_plan()
     elif mapf_solver_name == 'ccbs':
         # One solver with switches: ccbs_use_cardinal (cardinal conflicts first), ccbs_disjoint, ccbs_hlh.
@@ -228,6 +253,8 @@ def solve_mapf(map_, agents,mapf_solver_config:dict) -> Tuple[dict, float]:
         raise ValueError(f"Invalid algorithm: {mapf_solver_name}")
     solution_info = check_solution_collision(solution, agent_radius, solution_info, bodies, map_)
     summary = summarize_solution(solution, solution_info, mapf_solver_config, map_, bodies)
+    if preprocess_time is not None:
+        summary["preprocess_time"] = preprocess_time
     return summary
 
 
@@ -253,7 +280,10 @@ def solve_mapd(map_, agents, tasks, non_task_endpoints, mapf_solver_config: dict
     ``time_limit`` (wall seconds; default none), ``timestep_duration`` (default 1), ``delay_probability``
     (default 0), scheduled delays (``delay_times``, or ``n_delays_per_agent`` with ``delay_interval``: see
     ``MAPDParallelEnv``), ``seed`` (default 0; or pass ``rng``, a ``random.Random``, which then seeds the
-    delays) and ``neural_attf_options`` (more ``NeuralATTF`` keyword arguments).
+    delays), ``neural_attf_options`` (more ``NeuralATTF`` keyword arguments) and
+    ``preprocess_disk_collision`` (default False; also a ``solve_mapf`` key: sweep the roadmap once for a
+    fleet of equal discs before planning, see :func:`preprocess_disks`; ``preprocess_time`` in the summary;
+    ``"exact"``: with exact pairwise intervals, which SIPP then plans with, as ``sipp_exact_edges`` alone does).
 
     A task counts as completed on the tick its agent reaches the last waypoint (the environment's rule).
 
@@ -275,6 +305,7 @@ def solve_mapd(map_, agents, tasks, non_task_endpoints, mapf_solver_config: dict
     horizon = int(mapf_solver_config.get("horizon", 2000))
     time_limit = mapf_solver_config.get("time_limit") or float("inf")
     seed = rng.getrandbits(32) if rng is not None else int(mapf_solver_config.get("seed", 0))
+    preprocess_time = preprocess_disks(map_, agents, mapf_solver_config)
     env = MAPDParallelEnv(map_, tasks, agents=agents, parking=non_task_endpoints,
                           config={"dt": dt, "horizon": horizon, "seed": seed, "observations": "none",
                                   "delay_probability": float(mapf_solver_config.get("delay_probability", 0.0)),
@@ -291,12 +322,15 @@ def solve_mapd(map_, agents, tasks, non_task_endpoints, mapf_solver_config: dict
         policy = NeuralATTFPolicy(map_, agents, non_task_endpoints,
                                   heuristic_type=mapf_solver_config.get("heuristic_type", "euclidean"),
                                   low_level=mapf_solver_config.get("low_level", "sipp"), timestep_duration=dt,
-                                  **mapf_solver_config.get("neural_attf_options", {}))
+                                  **{"exact_edges": exact_edges(mapf_solver_config),
+                                     **mapf_solver_config.get("neural_attf_options", {})})
     st = time.perf_counter()
     obs, infos = env.reset(seed=seed)
     while env.agents and time.perf_counter() - st < time_limit:
         obs, _, _, _, infos = env.step(policy.act(obs, infos, env.world()))
     extra = {**policy.stats(), "runtime": time.perf_counter() - st, "tasks_created": list(env.generator.created)}
+    if preprocess_time is not None:
+        extra["preprocess_time"] = preprocess_time
     config = {"mapf_solver_name": name, "agent_radius": 0.0, "agent_velocity": 0.0, "time_limit": None,
               "max_iterations": None, "heuristic_type": "euclidean", **mapf_solver_config}
     return env.summary(extra, config)

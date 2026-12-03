@@ -103,11 +103,12 @@ def _bisect_right(a, n, x):
 
 
 @njit(cache=True)
-def _departures(now, leave_by, m_time, e_lo, e_hi, e_n, out_lo, out_hi, tmp_lo, tmp_hi):
-    """When the agent may start along the edge: ``[(now, leave_by)]`` less ``[t1 - m_time, t2]`` for each
+def _departures(now, leave_by, m_time, shift, e_lo, e_hi, e_n, out_lo, out_hi, tmp_lo, tmp_hi):
+    """When the agent may start along the edge: ``[(now, leave_by)]`` less ``[t1 - shift, t2]`` for each
     unsafe window overlapping ``[now, leave_by + m_time]``, split as ``SippNode.split_interval`` does, then
-    the windows reaching into ``[now, leave_by]``. Returns how many were written. ``tmp_lo`` / ``tmp_hi``:
-    scratch space."""
+    the windows reaching into ``[now, leave_by]``. ``shift``: ``m_time`` when the windows say when the edge
+    is covered (it is on the edge for ``m_time`` from its start), 0 when they are the unsafe starts
+    themselves (``exact_edges``). Returns how many were written. ``tmp_lo`` / ``tmp_hi``: scratch space."""
     end_t = leave_by + m_time
     k0 = _bisect_left(e_hi, e_n, now)                 # first unsafe window ending at or after now
     k1 = _bisect_right(e_lo, e_n, end_t)              # first starting after end_t
@@ -116,7 +117,7 @@ def _departures(now, leave_by, m_time, e_lo, e_hi, e_n, out_lo, out_hi, tmp_lo, 
         return 1                                       # nothing unsafe: the whole window, as is
     cnt = 1
     for k in range(k0, k1):
-        b_start = (e_lo[k] - m_time) - 1e-10
+        b_start = (e_lo[k] - shift) - 1e-10
         b_end = e_hi[k] + 1e-10
         m = 0
         for j in range(cnt):
@@ -155,7 +156,7 @@ def search_chunk(
         # vertex / per-heading node safe intervals, edge unsafe windows
         nd_lo, nd_hi, nd_n, ed_lo, ed_hi, ed_n,
         # the target and the estimate
-        h, goal, require_forever, oriented,
+        h, goal, require_forever, oriented, exact_edges,
         # search state (kept between calls)
         index, st_v, st_lo, st_hi, g, closed, parent, parent_t, act_w, act_m,
         hf, hc, hs, ht, ar_head, ar_next, ar_g, ar_e, ar_alive, meta,
@@ -214,7 +215,8 @@ def search_chunk(
             if not any_iv:
                 continue
             if e >= 0:
-                nwin = _departures(now, leave_by, m_time, ed_lo[e], ed_hi[e], ed_n[e], win_lo, win_hi, tmp_lo, tmp_hi)
+                nwin = _departures(now, leave_by, m_time, 0.0 if exact_edges else m_time, ed_lo[e], ed_hi[e], ed_n[e],
+                                   win_lo, win_hi, tmp_lo, tmp_hi)
             else:
                 win_lo[0], win_hi[0] = now, leave_by
                 nwin = 1

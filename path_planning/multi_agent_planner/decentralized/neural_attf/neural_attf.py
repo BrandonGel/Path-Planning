@@ -188,6 +188,7 @@ class NeuralATTF:
         parking_goal_clearance: float = 0.0,
         sipp_obstacle_horizon: float | None = None,
         sipp_clearance_margin: float = 0.005,
+        exact_edges: bool = False,
     ):
         """Token passing over ``graph_map`` for ``agents``: dicts with ``name``, ``start`` and, for agents with
         a body, ``"agent"`` (an ``Agent``: any 2D / 3D shape, ``clearance``, ``max_speed``), optionally a start
@@ -225,6 +226,9 @@ class NeuralATTF:
         # waypoint index k == time k * timestep_duration, for the agent's own path and
         # for the other agents' paths SIPP plans against.
         self.sipp_time_limit = sipp_time_limit
+        # SIPP low level, disc bodies: rule an edge out only for the starts at which two discs would really
+        # meet (SippPlanner's exact_edges), not whenever another agent is near any part of it.
+        self.exact_edges = bool(exact_edges)
         self.timestep_duration = float(timestep_duration)
         self.park_retry_cooldown = int(park_retry_cooldown)
         # Idle agents avoid parking within this distance of an ACTIVE (pending/assigned)
@@ -1237,6 +1241,7 @@ class NeuralATTF:
                 # need an unbounded interval so no committed path crosses the spot.
                 require_goal_safe_forever=rest_forever,
                 goal_safe_until=None if rest_forever else goal_safe_until,
+                exact_edges=self.exact_edges and body is not None and body.is_ball,
             )
 
         solution, info = build().compute_plan()
