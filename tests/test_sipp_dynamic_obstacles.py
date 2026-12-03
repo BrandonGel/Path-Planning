@@ -12,7 +12,7 @@ import numpy as np
 
 from path_planning.agent import Agent
 from path_planning.multi_agent_planner.centralized.sipp.graph_generation import SippGraph
-from path_planning.multi_agent_planner.decentralized.neural_attf.neural_attf import NeuralATTF
+from path_planning.multi_agent_planner.decentralized.continuous_neural_attf.continuous_neural_attf import ContinuousNeuralATTF as NeuralATTF
 from path_planning.utils.util import read_graph_sampler_from_yaml, set_global_seed
 from tests.helpers import MAP_2D
 
@@ -144,7 +144,7 @@ class TestOtherAgentSchedules(unittest.TestCase):
         self.assertEqual(horizons["mover"], 1.0)
 
     def test_vias_are_expanded_with_arc_fraction_timestamps(self):
-        from path_planning.multi_agent_planner.decentralized.neural_attf.neural_attf import _Waypoint
+        from path_planning.multi_agent_planner.decentralized.continuous_neural_attf.continuous_neural_attf import _Waypoint
 
         path = [_Waypoint((0.0, 0.0)), _Waypoint((0.6, 0.4), via=[(0.6, 0.0)]), _Waypoint((0.6, 1.4))]
         obj = self._planner({"me": [(9, 9)], "mover": path})
@@ -154,7 +154,7 @@ class TestOtherAgentSchedules(unittest.TestCase):
         self.assertEqual(horizons["mover"], 1.0)
 
     def test_vias_with_times_keep_the_planners_intra_tick_timing(self):
-        from path_planning.multi_agent_planner.decentralized.neural_attf.neural_attf import _Waypoint
+        from path_planning.multi_agent_planner.decentralized.continuous_neural_attf.continuous_neural_attf import _Waypoint
 
         # Wait at (1, 0) from 0.5 to 0.75 of tick 1, then move to (2, 0) by the tick end.
         path = [_Waypoint((0.0, 0.0)), _Waypoint((2.0, 0.0), via=[(1.0, 0.0), (1.0, 0.0)], via_t=[0.5, 0.75])]
@@ -274,17 +274,17 @@ class TestSippGoalSafeUntil(unittest.TestCase):
 
 class TestPlanTaskRouteJoin(unittest.TestCase):
     def test_join_keeps_the_vias_of_the_tick_that_reaches_a_waypoint(self):
-        from path_planning.multi_agent_planner.decentralized.neural_attf.neural_attf import _Waypoint
+        from path_planning.multi_agent_planner.decentralized.continuous_neural_attf.continuous_neural_attf import _Waypoint
 
         obj = NeuralATTF.__new__(NeuralATTF)
         obj.num_goal_wait_steps = 1
-        obj.low_level = "grid"  # skip the SIPP-only static reachability pre-check
+        obj._statically_reachable = lambda *a: True       # (no roadmap here)
         legs = {
             ((0.0, 0.0), (2.0, 0.0)): [_Waypoint((0.0, 0.0)), _Waypoint((2.0, 0.0), via=[(1.0, 0.0)], via_t=[0.4])],
             ((2.0, 0.0), (2.0, 2.0)): [_Waypoint((2.0, 0.0)), _Waypoint((2.0, 2.0), via=[(2.0, 1.0)], via_t=[0.5])],
         }
         obj.plan = lambda name, s, g, *a, **k: {name: list(legs[(tuple(s), tuple(g))])}
-        joined, n = obj._plan_task_route("a", (0.0, 0.0), [(2.0, 0.0), (2.0, 2.0)], {}, [])
+        joined, n = obj._plan_task_route("a", (0.0, 0.0), [(2.0, 0.0), (2.0, 2.0)])
         self.assertEqual(n, 2)
         self.assertEqual([tuple(p) for p in joined], [(0.0, 0.0), (2.0, 0.0), (2.0, 0.0), (2.0, 2.0), (2.0, 2.0)])
         # Tick 1 reaches (2, 0) through (1, 0) at 0.4: the join must keep that.
@@ -296,89 +296,62 @@ class TestPlanTaskRouteJoin(unittest.TestCase):
         self.assertEqual(getattr(joined[4], "via", ()), ())
 
 
-class TestSimulationBodyBackstop(unittest.TestCase):
-    def _sim_and_algo(self, paths, delay_names=()):
-        from path_planning.multi_agent_planner.decentralized.neural_attf.neural_attf import _Waypoint
-        from path_planning.multi_agent_planner.decentralized.neural_attf.simulation import Simulation
+class TestExecutorBodyBackstop(unittest.TestCase):
+    """The MAPD environment's hold backstop (``KinematicBackend``) on given paths."""
 
+    def _run(self, paths, delay=0.0):
+        from tests.helpers import executor
         agents = [{"name": n, "start": tuple(p[0]), "agent": Agent.disc(0.5)} for n, p in paths.items()]
-        sim = Simulation(tasks=[], agents=agents, rng=random.Random(0))
-
-        class _Algo:
-            def __init__(self):
-                self.token = {"agents": {n: [_Waypoint(q) for q in p] for n, p in paths.items()}}
-                self.seen_delayed = []
-
-            def time_forward(self, t, position, delayed):
-                self.seen_delayed.append(list(delayed))
-
-            def get_token(self):
-                return self.token
-
-        return sim, _Algo()
+        env = executor(agents, delay=delay)
+        _, _, _, _, infos = env.step({n: {"path": list(p)} for n, p in paths.items()})
+        return env, infos
 
     def test_mover_sweeping_through_a_stopped_agent_is_held_and_reported(self):
         # "b" rests on (1, 0); "a" was planned to drive (0,0) -> (2,0) straight through it.
-        sim, algo = self._sim_and_algo({"a": [(0.0, 0.0), (2.0, 0.0)], "b": [(1.0, 0.0)]})
-        sim.time_forward(algo)
-        self.assertEqual(sim.actual_paths["a"][-1]["x"], 0.0)   # held
-        self.assertEqual(len(algo.token["agents"]["a"]), 2)     # plan kept for the re-sync
-        sim.time_forward(algo)
-        self.assertEqual(algo.seen_delayed[-1], ["a"])          # reported next tick
+        env, infos = self._run({"a": [(0.0, 0.0), (2.0, 0.0)], "b": [(1.0, 0.0)]})
+        self.assertEqual(env.schedule()["a"][-1]["x"], 0.0)         # held
+        self.assertTrue(infos["a"]["held"])
+        self.assertEqual(infos["a"]["consumed"], 0)                   # plan kept for the retry
+        self.assertEqual(len(env.world()["agents"]["a"]["path"]), 1)  # (the rest after its position)
+        self.assertEqual(env.world()["delayed"], ["a"])               # reported to the planner next tick
 
     def test_escape_from_inside_a_footprint_is_not_held(self):
         # "a" was stopped 0.3 from "b" (inside 2r = 1.0) and now drives straight away.
-        sim, algo = self._sim_and_algo({"a": [(0.3, 0.0), (2.0, 0.0)], "b": [(0.0, 0.0)]})
-        sim.time_forward(algo)
-        self.assertEqual(sim.actual_paths["a"][-1]["x"], 2.0)
+        env, _ = self._run({"a": [(0.3, 0.0), (2.0, 0.0)], "b": [(0.0, 0.0)]})
+        self.assertEqual(env.schedule()["a"][-1]["x"], 2.0)
 
     def test_random_delay_is_reported_to_the_planner(self):
-        sim, algo = self._sim_and_algo({"a": [(0.0, 0.0), (2.0, 0.0), (4.0, 0.0)]})
-        sim.delay_probability = 1.0
-        sim.time_forward(algo)
-        self.assertEqual(sim.actual_paths["a"][-1]["x"], 0.0)
-        self.assertEqual(len(algo.token["agents"]["a"]), 3)
-        sim.time_forward(algo)
-        self.assertEqual(algo.seen_delayed[-1], ["a"])
+        env, infos = self._run({"a": [(0.0, 0.0), (2.0, 0.0), (4.0, 0.0)]}, delay=1.0)
+        self.assertEqual(env.schedule()["a"][-1]["x"], 0.0)
+        self.assertTrue(infos["a"]["delayed"])
+        self.assertEqual(infos["a"]["consumed"], 0)
+        self.assertEqual(len(env.world()["agents"]["a"]["path"]), 2)
+        self.assertEqual(env.world()["delayed"], ["a"])
 
     def test_clear_pass_is_not_held(self):
-        sim, algo = self._sim_and_algo({"a": [(0.0, 0.0), (2.0, 0.0)], "b": [(1.0, 1.5)]})
-        sim.time_forward(algo)
-        self.assertEqual(sim.actual_paths["a"][-1]["x"], 2.0)
+        env, _ = self._run({"a": [(0.0, 0.0), (2.0, 0.0)], "b": [(1.0, 1.5)]})
+        self.assertEqual(env.schedule()["a"][-1]["x"], 2.0)
 
 
-class TestSimulationExecutesTimedWaypoints(unittest.TestCase):
+class TestExecutorTimedWaypoints(unittest.TestCase):
     def test_one_time_sampled_waypoint_per_tick_and_planner_stamps(self):
-        from path_planning.multi_agent_planner.decentralized.neural_attf.neural_attf import _Waypoint
-        from path_planning.multi_agent_planner.decentralized.neural_attf.simulation import Simulation
+        from path_planning.multi_agent_planner.decentralized.continuous_neural_attf.continuous_neural_attf import _Waypoint
+        from tests.helpers import executor
 
         # Arc budget 10 would swallow both short samples; time-sampled waypoints must
         # still be consumed exactly one per tick, stamped at their via_t fractions.
-        sim = Simulation(tasks=[], agents=[{"name": "a", "start": (0.0, 0.0), "agent": Agent.disc(0.1, 10.0)}],
-                         timestep_duration=1.0)
+        env = executor([{"name": "a", "start": (0.0, 0.0), "agent": Agent.disc(0.1, 10.0)}])
         path = [
             _Waypoint((0.0, 0.0)),
             _Waypoint((2.0, 0.0), via=[(1.0, 0.0), (1.0, 0.0)], via_t=[0.5, 0.75]),
             _Waypoint((3.0, 0.0), via=[], via_t=[]),
         ]
-
-        class _Algo:
-            def __init__(self):
-                self.token = {"agents": {"a": list(path)}}
-
-            def time_forward(self, *a, **k):
-                pass
-
-            def get_token(self):
-                return self.token
-
-        algo = _Algo()
-        sim.time_forward(algo)
-        self.assertEqual(len(algo.token["agents"]["a"]), 2)
-        got = [(p["t"], p["x"]) for p in sim.actual_paths["a"]]
+        _, _, _, _, infos = env.step({"a": {"path": path}})
+        self.assertEqual(infos["a"]["consumed"], 1)
+        got = [(p["t"], p["x"]) for p in env.schedule()["a"]]
         self.assertEqual(got, [(0, 0.0), (0.5, 1.0), (0.75, 1.0), (1.0, 2.0)])
-        sim.time_forward(algo)
-        self.assertEqual(sim.actual_paths["a"][-1], {"t": 2.0, "x": 3.0, "y": 0.0, "yaw": 0.0})
+        env.step({})
+        self.assertEqual(env.schedule()["a"][-1], {"t": 2.0, "x": 3.0, "y": 0.0, "yaw": 0.0})
 
 
 

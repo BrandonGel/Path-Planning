@@ -27,7 +27,7 @@ class TestBodies(unittest.TestCase):
         cfg = {"agent_radius": 0.4, "agent_velocity": 2.0, "agent_clearance": 0.1}
         self.assertIsNone(config_agent(cfg, "cbs").max_speed)            # unit steps
         self.assertEqual(config_agent(cfg, "sipp").max_speed, 2.0)       # continuous time
-        self.assertEqual(config_agent(cfg, "neural_attf").clearance, 0.1)
+        self.assertEqual(config_agent(cfg, "continuous_neural_attf").clearance, 0.1)
         self.assertIsNone(config_agent({"agent_radius": 0.0}, "sipp"))   # point particles
         own = Agent(Rectangle(1.0, 0.5))
         agents = with_bodies([{"name": "a"}, {"name": "b", "agent": own}], cfg, "icbs")
@@ -88,10 +88,23 @@ class TestSolveMapd(unittest.TestCase):
         map_ = _room_map()
         agents = [{"name": f"a{i}", "start": s} for i, s in enumerate(shapes.TestEndToEnd.STARTS)]
         summary = solve_mapd(map_, agents, shapes.TestEndToEnd.TASKS, shapes.TestEndToEnd.PARKING,
-                             {"agent": RECT, "heuristic_type": "manhattan", "horizon": 150})
+                             {"mapf_solver_name": "continuous_neural_attf", "agent": RECT,
+                              "heuristic_type": "manhattan", "horizon": 150})
         self.assertTrue(summary["success"])
         self.assertFalse(summary["collision"])
         self.assertEqual(summary["completed_tasks"], len(shapes.TestEndToEnd.TASKS))
         self.assertEqual(summary["agents"]["a0"], RECT.to_dict())
         self.assertGreater(summary["path_length"], 0.0)
+        self.assertEqual(summary["mapf_solver_name"], "continuous_neural_attf")
+
+    def test_neural_attf_is_the_grid_planner_for_points(self):
+        agents = [{"name": f"a{i}", "start": s} for i, s in enumerate(shapes.TestEndToEnd.STARTS)]
+        run = lambda map_, **config: solve_mapd(map_, agents, shapes.TestEndToEnd.TASKS, shapes.TestEndToEnd.PARKING,
+                                                {"heuristic_type": "manhattan", "horizon": 150, **config})
+        summary = run(_room_map(0.0))                                       # the default solver
         self.assertEqual(summary["mapf_solver_name"], "neural_attf")
+        self.assertTrue(summary["success"])
+        self.assertEqual(summary["completed_tasks"], len(shapes.TestEndToEnd.TASKS))
+        for config in ({"agent_radius": 0.3}, {"agent": RECT}, {"low_level": "sipp"}):
+            with self.assertRaisesRegex(ValueError, "continuous_neural_attf", msg=config):
+                run(_room_map(0.0), **config)

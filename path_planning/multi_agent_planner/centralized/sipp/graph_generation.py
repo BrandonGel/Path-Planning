@@ -10,6 +10,7 @@ from numba import njit
 from path_planning.agent import Agent
 from path_planning.common.environment.map.graph_sampler import GraphSampler
 from path_planning.multi_agent_planner.centralized.cbs.data_types import _heading_of, _make_ori, _ori_between
+from path_planning.common.world.collision_checking.sweep.disk_table import edge_durations
 from path_planning.multi_agent_planner.sweep_cache import shared_sweep_cache
 
 # graph_map -> (roadmap signature, vertex keys, directed edge keys, position -> vertex id, edge key -> edge id)
@@ -398,10 +399,17 @@ class SippGraph(object):
     3D), worked out on demand from the obstacles that block the bounding ball there. Point particles keep
     the unit-step rules: a vertex is taken for one step, and swaps along an edge are checked against the
     obstacles' states.
+
+    ``exact_edges`` (a disc agent): an edge's record holds the starts along it that are ruled out, not
+    when the edge is covered. Against a disc obstacle these are exact (CPLP's pairwise intervals,
+    ``CollisionBase.disc_departures``): the starts at which the two discs, each where it really is along its
+    own move, would come within reach. Without it an edge is closed to the agent for as long as the
+    obstacle is near any part of it. Against other bodies the covered window is used as before.
     """
 
     def __init__(self, graph_map: GraphSampler, dynamic_obstacles: dict | None = None, agent: Agent | None = None,
-                 obstacle_horizon: float | dict | None = None, exact_vertices: bool = False):
+                 obstacle_horizon: float | dict | None = None, exact_vertices: bool = False,
+                 exact_edges: bool = False):
         self.graph_map = graph_map
         self.agent = agent
         if isinstance(obstacle_horizon, dict):
@@ -421,6 +429,10 @@ class SippGraph(object):
         else:
             self._rule = "radius"
         self._cache = shared_sweep_cache(graph_map, "sipp")
+        # Edge records as the starts ruled out (see the class docstring) instead of when the edge is covered.
+        self.exact_edges = bool(exact_edges)
+        if self.exact_edges and (agent is None or not agent.is_ball):
+            raise ValueError("SippGraph: exact_edges is for a disc agent (a ball body)")
         # Vertices per heading (vertex_node) for a body that is not a ball, unless switched off.
         self.oriented = exact_vertices and agent is not None and not agent.is_ball
         if self.oriented:
@@ -572,7 +584,8 @@ class SippGraph(object):
         ``_block_wait`` / ``_block_move`` piece by piece, without visiting each covered vertex and edge in
         Python. What each sweep covers is kept as rows of ids (``_SweepRows``) in the sweep cache, so it
         is dropped with the sweeps it was made from."""
-        rows = self._cache.get_or_compute(("rows", None if self.agent is None else self.agent.key, self._rule), _SweepRows)
+        rows = self._cache.get_or_compute(("rows", None if self.agent is None else self.agent.key, self._rule,
+                                           self.exact_edges), _SweepRows)
         slot_of, inf = rows.slot, float('inf')
         slots, lo_off, hi_off = [], [], []
         for body, p, q, heading, speed, t1, t2 in pieces:
@@ -588,10 +601,11 @@ class SippGraph(object):
                 slot = slot_of[key] = len(rows.positions)
                 # A wait covers its footprint for as long as it lasts: zero windows, to which the wait's
                 # own start and end are added.
-                for group, ids, covered in ((rows.vertices, self._vid, vertices), (rows.edges, self._eid, edges)):
+                for group, ids, covered, zero in ((rows.vertices, self._vid, vertices, wait),
+                                                  (rows.edges, self._eid, edges, wait and not self.exact_edges)):
                     group.add([ids[x] for x, _, _ in covered],
-                              [0.0] * len(covered) if wait else [a for _, a, _ in covered],
-                              [0.0] * len(covered) if wait else [b for _, _, b in covered])
+                              [0.0] * len(covered) if zero else [a for _, a, _ in covered],
+                              [0.0] * len(covered) if zero else [b for _, _, b in covered])
                 rows.positions.append([x for x, _, _ in vertices])
             slots.append(slot)
             lo_off.append(t1)
@@ -689,25 +703,49 @@ class SippGraph(object):
         other = self.agent
         mover = body if body is not None else _POINT             # a point obstacle: covered by the agent's reach
         key = (mover.key, None if other is None else other.key, self._rule, tuple(map(tuple, path)), hold,
-               None if heading is None else np.asarray(heading, dtype=float).tobytes(), speed)
+               None if heading is None else np.asarray(heading, dtype=float).tobytes(), speed, self.exact_edges)
 
         def compute():
             (vid, t1, t2), (src, tgt, e1, e2) = self.graph_map.sweep_paths(
                 mover, [np.array(path, dtype=float)], goal_hold=hold, other=other, clearance=self._rule,
                 heading=None if heading is None else [heading], speed=speed)[0]
             nt = self.graph_map._node_current_tuples
-            return ([(nt[v], a, b) for v, a, b in zip(vid.tolist(), t1.tolist(), t2.tolist())],
+            vertices = [(nt[v], a, b) for v, a, b in zip(vid.tolist(), t1.tolist(), t2.tolist())]
+            if self.exact_edges:
+                return vertices, self._departure_edges(mover, path, speed, src, tgt, e1, e2)
+            return (vertices,
                     [((nt[u], nt[w]), a, b) for u, w, a, b in zip(src.tolist(), tgt.tolist(), e1.tolist(), e2.tolist()) if u != w])
 
         return self._cache.get_or_compute(key, compute)
+
+    def _departure_edges(self, mover, path, speed, src, tgt, e1, e2):
+        """``exact_edges``: the edge part of a sweep as the starts ruled out, ``[((p, q), lo, hi)]``. A move
+        from t = 0: no start in ``(lo, hi)``; a wait over ``[t1, t2]``: none in ``(t1 + lo, t2 + hi)``.
+        A disc ``mover``: exact. Another body: from when it covers the edge (``src``, ``tgt``, ``e1``,
+        ``e2``): the agent is on the edge for its travel time ``m`` from its start, so ``(e1 - m, e2)``."""
+        agent, backend = self.agent, self.graph_map.collision_sweep
+        nt = self.graph_map._node_current_tuples
+        if mover.is_ball:
+            src, tgt, lo, hi = backend.disc_departures(
+                path, mover.reach + agent.reach, speed if speed is not None else mover.max_speed, agent.max_speed,
+                edges=(src, tgt))
+        else:
+            m = edge_durations(backend.vertex_positions, src, tgt, agent.max_speed)
+            lo, hi = (-m, np.zeros(len(src))) if len(path) == 1 else (e1 - m, e2)
+        return [((nt[u], nt[w]), a, b) for u, w, a, b in zip(src.tolist(), tgt.tolist(), lo.tolist(), hi.tolist())
+                if u != w]
 
     def _block_wait(self, body, p, heading, t1, t2):
         """``body`` standing at ``p`` over ``[t1, t2]`` blocks its footprint then."""
         vertices, edges = self._sweep(body, [p], float('inf'), heading, None)
         for v, _, _ in vertices:
             self.sipp_graph[v].split_interval(t1, t2)
-        for e, _, _ in edges:
-            self.sipp_graph[e].add_unsafe_interval(t1, t2)
+        if self.exact_edges:                                 # (the starts ruled out by a wait over [t1, t2])
+            for e, lo, hi in edges:
+                self.sipp_graph[e].add_unsafe_interval(t1 + lo, t2 + hi)
+        else:
+            for e, _, _ in edges:
+                self.sipp_graph[e].add_unsafe_interval(t1, t2)
         self._mark(vertices, edges)
         if self.oriented and vertices:
             self._remember_wait(body, p, heading, t1, t2, [v for v, _, _ in vertices])

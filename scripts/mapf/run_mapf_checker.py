@@ -24,7 +24,7 @@ import yaml
 from path_planning.multi_agent_planner.mapf_solver import MAPF_SOLVERS
 from path_planning.utils.checker import check_collision, check_collision_bodies, check_time_anomaly, check_velocity_anomaly
 
-SOLVERS = (*MAPF_SOLVERS, "neural_attf")
+SOLVERS = (*MAPF_SOLVERS, "neural_attf", "continuous_neural_attf")
 ROOT = "path_planning/maps/2d"
 
 

@@ -424,7 +424,7 @@ def read_mapd_from_yaml(filename: str) -> dict:
     ``map.start_locations`` / ``map.goal_locations`` fields are grouped as pairs
     (each entry is ``[[x, y], [x, y]]``) and, together with ``n_tasks`` /
     ``task_freq`` / ``n_delays_per_agent``, drive random task generation (see
-    ``gen_mapd_tasks``). All coordinates are world-frame; convert them with
+    ``TaskGenerator.generate``). All coordinates are world-frame; convert them with
     :func:`points_to_roadmap_frame` / :func:`mapd_agents_to_roadmap_frame` before
     handing to a planner.
 
@@ -433,29 +433,31 @@ def read_mapd_from_yaml(filename: str) -> dict:
 
     Returns:
         Dict with raw (world-coordinate) ``agents``, ``tasks``,
-        ``non_task_endpoints``, ``start_locations``, ``goal_locations`` and the
-        scalar config fields ``n_tasks``, ``task_freq``, ``n_delays_per_agent``.
+        ``non_task_endpoints``, ``task_endpoints``, ``start_locations``, ``goal_locations`` and the
+        scalar config fields ``n_tasks``, ``task_freq`` (a number; default 1.0), ``n_delays_per_agent``.
     """
     with open(filename, 'r') as yaml_file:
         yaml_data = yaml.load(yaml_file, Loader=yaml.FullLoader)
     map_block = yaml_data.get('map', {})
+    task_freq = yaml_data.get('task_freq', 1.0)              # (Neural-ATTF files store it as a 1-element list)
     return {
         'agents': yaml_data.get('agents', []),
         'tasks': yaml_data.get('tasks', []),
         'non_task_endpoints': map_block.get('non_task_endpoints', []),
+        'task_endpoints': map_block.get('task_endpoints', []),
         'start_locations': map_block.get('start_locations', []),
         'goal_locations': map_block.get('goal_locations', []),
         'n_tasks': yaml_data.get('n_tasks', 0),
-        'task_freq': yaml_data.get('task_freq', None),
+        'task_freq': float(task_freq[0] if isinstance(task_freq, (list, tuple)) else task_freq),
         'n_delays_per_agent': yaml_data.get('n_delays_per_agent', 0),
     }
 
 
 def mapd_agents_to_roadmap_frame(map_: GraphSampler, agents: List[dict]) -> List[dict]:
     """
-    Convert MAPD agents (``name`` + ``start`` only, no ``goal``) into the
-    roadmap-native frame. NeuralATTF only consumes agent ``name``/``start``, so no
-    goal is required here (cf. :func:`agents_yaml_to_roadmap_frame`).
+    Convert MAPD agents (``name`` + ``start``, no ``goal``) into the roadmap-native
+    frame (cf. :func:`agents_yaml_to_roadmap_frame`). Their other keys (``agent``, the
+    body; ``type``; ``yaw``) are kept.
 
     Args:
         map_: Constructed ``GraphSampler`` for the instance.
@@ -463,11 +465,11 @@ def mapd_agents_to_roadmap_frame(map_: GraphSampler, agents: List[dict]) -> List
             :func:`read_mapd_from_yaml`.
 
     Returns:
-        New list of ``{name, start}`` dicts with ``start`` in roadmap-native frame.
+        New list of agent dicts with ``start`` in roadmap-native frame.
     """
     starts = points_to_roadmap_frame(map_, [a["start"] for a in agents])
     return [
-        {"name": a.get("name", f"agent{i}"), "start": s}
+        {**{k: v for k, v in a.items() if k != "goal"}, "name": a.get("name", f"agent{i}"), "start": s}
         for i, (a, s) in enumerate(zip(agents, starts))
     ]
 

@@ -6,7 +6,7 @@ Reads the map, agents and ``start_locations`` / ``goal_locations`` /
 (its predefined ``tasks`` are ignored), samples a continuous PRM roadmap, and runs
 the token-passing planner with a radius-``agent_radius`` disk footprint. Agent–agent
 clearance is computed as the set of graph nodes each disk covers via the map's CGAL
-swept-collision query (see ``NeuralATTF._covered_nodes``); static clearance comes
+swept-collision query (see ``ContinuousNeuralATTF._covered_nodes``); static clearance comes
 from obstacle inflation.
 
 Because PRM nodes are sampled (not on a grid), the task/parking/agent endpoints are
@@ -14,7 +14,7 @@ registered as graph nodes up front (``register_task_endpoints=True``) so A* can
 reach them at their exact coordinates.
 
 Usage:
-    python scripts/mapf/run_neural_attf_continous.py [roadmap_type] [sweep_backend] [--map path/to/mapd.yaml]
+    python scripts/mapd/run_neural_attf_continous.py [roadmap_type] [sweep_backend] [--map path/to/mapd.yaml]
 
 Outputs:
     figs/neural_attf/neural_attf_continuous.png
@@ -36,12 +36,10 @@ for _p in (_PROJECT_ROOT, _SCRIPT_DIR):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from path_planning.multi_agent_planner.decentralized.neural_attf.tasks_generator import (
-    convert_mapd_tasks,
-    gen_mapd_tasks,
-)
+from path_planning.tasks import TaskGenerator
 from path_planning.utils.util import points_to_roadmap_frame, set_global_seed
-from run_neural_attf import _make_map_mapd, _map_tag, _map_yaml_from_argv, _solve_and_save
+from scripts.mapd.run_neural_attf import (_make_map_mapd, _map_tag, _map_yaml_from_argv, _run_tasks,  # noqa: E402
+                                          _show_endpoints, _solve_and_save, _task_files_from_argv)
 
 
 def _run_continuous(
@@ -74,39 +72,17 @@ def _run_continuous(
         register_task_endpoints=True, roadmap_type=roadmap_type, sweep_backend=sweep_backend,
     )
 
-    # Scenario config from the YAML. ``task_freq`` is stored as a 1-element list.
-    n_tasks = int(mapd.get("n_tasks", 0))
-    task_freq = mapd.get("task_freq", 1.0)
-    if isinstance(task_freq, (list, tuple)):
-        task_freq = task_freq[0]
+    n_tasks, task_freq = int(mapd["n_tasks"]), mapd["task_freq"]
 
-    # Generate random multi-leg tasks; in continuous mode points_to_roadmap_frame
-    # passes world coords through — they coincide with the registered endpoint nodes.
-    raw_tasks = gen_mapd_tasks(
-        start_location_pairs=mapd["start_locations"],
-        goal_location_pairs=mapd["goal_locations"],
-        n_tasks=n_tasks,
-        task_freq=task_freq,
-        rng=rng,
-    )
-    tasks = convert_mapd_tasks(
-        raw_tasks, point_fn=lambda p: points_to_roadmap_frame(map_, [p])[0]
-    )
-    n_waypoints = sum(len(t["waypoints"]) for t in tasks)
+    # Random multi-leg tasks (start pair -> goal pair -> back), released task_freq per tick.
+    tasks = TaskGenerator.generate(n_tasks, task_freq, start_pairs=mapd["start_locations"],
+                                   goal_pairs=mapd["goal_locations"], seed=seed)
+    parking_pts = points_to_roadmap_frame(map_, mapd["non_task_endpoints"])
+    n_waypoints = _show_endpoints(map_, tasks, parking_pts)
     print(
-        f"  {len(agents)} agents | {len(tasks)} tasks ({n_waypoints} waypoints) "
+        f"  {len(agents)} agents | {n_tasks} tasks ({n_waypoints} waypoints) "
         f"| {len(map_.nodes)} nodes | task_freq={task_freq} | velocity={velocity}"
     )
-
-    # Surface pickups/deliveries/parking in the figures/GIF (cosmetic only):
-    # within each task's waypoints, even indices are pickups, odd are deliveries.
-    parking_pts = points_to_roadmap_frame(map_, mapd["non_task_endpoints"])
-    pickups, deliveries = [], []
-    for t in tasks:
-        wps = t["waypoints"]
-        pickups += list(wps[0::2])
-        deliveries += list(wps[1::2])
-    map_.set_endpoints(pickups=pickups, deliveries=deliveries, parking=parking_pts)
 
     _solve_and_save(
         map_=map_,
@@ -124,7 +100,7 @@ def _run_continuous(
         out_dir_yaml=out_dir_yaml,
         make_gif=make_gif,
         velocity=velocity,
-        low_level="sipp",
+        solver="continuous_neural_attf",
         extra_summary={
             "map_yaml": map_yaml,
             "n_tasks": n_tasks,
@@ -139,10 +115,17 @@ def main():
     # CLI: `python run_neural_attf_continous.py [roadmap_type] [sweep_backend] [--map path/to/mapd.yaml]`
     # roadmap_type: halton (default), prm, rrg, cdt, voronoi, midpoints, centroids, dt
     # sweep_backend: auto (default; shapely in 2D, cgal in 3D+), or force cgal/shapely
+    # With `--tasks tasks.yaml [--agents agents.yaml]` the fleet and the tasks come from those files
+    # (see run_neural_attf.py), not from random draws.
     map_yaml = _map_yaml_from_argv()  # strip --map first so positionals keep their slots
+    tasks_yaml, agents_yaml = _task_files_from_argv()
     roadmap_type = sys.argv[1] if len(sys.argv) > 1 else "halton"
     sweep_backend = sys.argv[2] if len(sys.argv) > 2 else "auto"
     set_global_seed(42)
+    if tasks_yaml:
+        _run_tasks(map_yaml, tasks_yaml, agents_yaml, use_discrete_space=False, horizon=2000, seed=42,
+                   roadmap_type=roadmap_type, sweep_backend=sweep_backend)
+        return
     _run_continuous(
         map_yaml=map_yaml,
         horizon=2000,

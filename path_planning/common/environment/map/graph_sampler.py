@@ -399,6 +399,49 @@ class GraphSampler(GraphSamplerBase):
         self._node_current_tuples = [tuple(n.current) for n in self.nodes]
         self.sweep_version += 1
 
+    def preprocess_disk_collision(self, agent=None, radius=None, velocity=None, chunk: int = 20000,
+                                  exact: bool = False):
+        """Sweep the whole roadmap once for a fleet of equal discs, before planning (as CPLP preprocesses
+        its graph): what a disc covers, and when, along every directed roadmap edge and while waiting at
+        every vertex. ``get_collision_sweep`` and ``sweep_paths`` then look single roadmap moves and waits
+        of such discs up instead of sweeping them; their results are the same either way (with a start
+        time ``t0`` other than 0, to float rounding).
+
+        - ``agent``: the fleet's ``Agent`` (a disc), or the fleet's ``Agent`` s, which must then be equal
+          discs (one radius + clearance and one speed). The table is for one of them kept clear of
+          another: sweep radius ``2 * (radius + clearance)``, at its ``max_speed``.
+        - or ``radius`` (one agent's radius) and ``velocity`` (None: every move takes 1 time unit).
+        - ``exact``: also the pairwise intervals CPLP keeps: for every move and wait, which edges another
+          such disc must not start along and exactly when (``disc_departures`` reads them; SIPP's
+          ``exact_edges`` plans with them). Without it an edge counts as covered wherever on it the
+          other disc is.
+
+        Returns the ``DiskCollisionTable`` (``build_time``, ``n_rows``, ``nbytes``). Tables are kept per
+        (sweep radius, speed), so fleets with a few disc types can call this once per pair, and are dropped
+        when the roadmap changes (the sweep is rebound). Other queries (longer paths, off-roadmap points,
+        other radii or speeds, polygons) are swept as before."""
+        if agent is not None:
+            fleet = [agent] if isinstance(agent, Agent) else list(agent)
+            if not fleet or any(a is None or not a.is_ball for a in fleet) or \
+                    len({(round(a.reach, 9), a.max_speed) for a in fleet}) != 1:
+                raise ValueError("preprocess_disk_collision is for a fleet of equal discs (one radius + "
+                                 "clearance and one speed)")
+            sweep_radius, velocity = 2.0 * fleet[0].reach, fleet[0].max_speed
+        elif radius is not None and radius > 0:
+            sweep_radius = 2.0 * float(radius)
+        else:
+            raise ValueError("preprocess_disk_collision: give a disc Agent or a radius > 0")
+        if not self.nodes or len(self.edges) == 0:
+            raise ValueError("preprocess_disk_collision: generate the roadmap first")
+        self.use_collision_sweep = True
+        self.set_collision_sweep()
+        return self.collision_sweep.preprocess_disk_collision(sweep_radius, velocity, chunk, exact)
+
+    def disc_departures(self, path, radius, velocity=None, agent_velocity=None):
+        """``collision_sweep.disc_departures`` (see ``CollisionBase``): exactly when another disc must not
+        start along the roadmap's edges because of a disc moving along / standing at ``path``."""
+        return self.collision_sweep.disc_departures(path, radius, velocity, agent_velocity)
+
     def get_collision_sweep(self, p1: tuple[float,float], p2: tuple[float,float],v=None, r: float = 0.5, use_interval: bool = False,get_time_interval: bool = False):
         """The planners' per-move disc query: the roadmap elements a disc of radius ``r`` moving ``p1 -> p2``
         at speed ``v`` touches, keyed by node coordinates.
@@ -413,8 +456,8 @@ class GraphSampler(GraphSamplerBase):
         if not self.use_collision_sweep:
             return None
         wait = tuple(p1) == tuple(p2)
-        (vid, vt1, vt2), (src, tgt, et1, et2) = _disc_sweep_paths(
-            self.collision_sweep, [p1] if wait else [p1, p2], r, v or None, goal_hold=float("inf") if wait else 0.0)[0]
+        path, hold = ([p1] if wait else [p1, p2]), (float("inf") if wait else 0.0)
+        (vid, vt1, vt2), (src, tgt, et1, et2) = self.collision_sweep.disc_sweep_one(path, r, v or None, hold=hold)
         nt = self._node_current_tuples
         v_pos, v_win = [nt[i] for i in vid.tolist()], list(zip(vt1.tolist(), vt2.tolist()))
         vertices = dict(zip(v_pos, v_win))
@@ -503,6 +546,13 @@ class GraphSampler(GraphSamplerBase):
             if not idx:
                 continue
             if is_ball:
+                if backend.has_disk_tables:              # preprocessed moves and waits: looked up
+                    for i in idx:
+                        out[i] = backend.disk_lookup(paths[i], ball_r[i] + buffers[i] + grow, speeds[i], t0s[i],
+                                                     holds[i])
+                    idx = [i for i in idx if out[i] is None]
+                    if not idx:
+                        continue
                 res = _disc_sweep_paths(backend, take(paths), [ball_r[i] + buffers[i] + grow for i in idx],
                                         take(speeds), take(t0s), take(turns), take(holds))
             else:

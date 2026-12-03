@@ -28,20 +28,15 @@ for _p in (_PROJECT_ROOT, _SCRIPT_DIR):
 import numpy as np
 
 from path_planning.agent import Agent
-from path_planning.multi_agent_planner.mapf_solver import solve_mapf
-from path_planning.multi_agent_planner.decentralized.neural_attf.neural_attf import NeuralATTF
-from path_planning.multi_agent_planner.decentralized.neural_attf.simulation import Simulation
-from path_planning.multi_agent_planner.decentralized.neural_attf.tasks_generator import (
-    convert_mapd_tasks,
-    gen_mapd_tasks,
-)
+from path_planning.multi_agent_planner.mapf_solver import solve_mapd, solve_mapf
+from path_planning.tasks import TaskGenerator
 from path_planning.utils.util import (
     points_to_roadmap_frame,
     read_agents_from_yaml,
     read_graph_sampler_from_yaml,
     set_global_seed,
 )
-from run_neural_attf import _make_map_mapd
+from scripts.mapd.run_neural_attf import _make_map_mapd
 
 MAPF_YAML = "path_planning/maps/2d/2d.yaml"
 MAPD_YAML = "path_planning/maps/2d/2d_mapd.yaml"
@@ -95,37 +90,25 @@ def run_solve_mapf(solver_name: str, backend: str, agent_radius: float, velocity
     }
 
 
-def run_neural_attf(backend: str, agent_radius: float, velocity: float, horizon: int = 400):
-    set_global_seed(42)
-    rng = random.Random(42)
+def run_neural_attf(backend: str, agent_radius: float, velocity: float, horizon: int = 400, seed: int = 42):
+    set_global_seed(seed)
+    rng = random.Random(seed)
     map_, agents, mapd, nodes, road_map = _make_map_mapd(
         MAPD_YAML, use_discrete_space=False, agent_radius=agent_radius,
         register_task_endpoints=True, roadmap_type="prm", sweep_backend=backend,
     )
-    tf = mapd.get("task_freq", 1.0)
-    if isinstance(tf, (list, tuple)):
-        tf = tf[0]
-    tasks = convert_mapd_tasks(
-        gen_mapd_tasks(mapd["start_locations"], mapd["goal_locations"], int(mapd["n_tasks"]), tf, rng=rng),
-        point_fn=lambda p: points_to_roadmap_frame(map_, [p])[0],
-    )
+    tasks = TaskGenerator.generate(int(mapd["n_tasks"]), mapd["task_freq"], start_pairs=mapd["start_locations"],
+                                   goal_pairs=mapd["goal_locations"], seed=seed)
     parking = points_to_roadmap_frame(map_, mapd["non_task_endpoints"])
     if agent_radius > 0:
         agents = [dict(a, agent=Agent.disc(agent_radius, velocity or None)) for a in agents]
-    planner = NeuralATTF(
-        graph_map=map_, agents=agents, non_task_endpoints=parking, a_star_max_iter=4000,
-        alpha=0.001, heuristic_type="euclidean", low_level="sipp",
-    )
-    sim = Simulation(tasks=[], agents=agents, delay_probability=0.0, rng=rng)
-    target = len(tasks)
-    while planner.get_completed_tasks() < target and sim.get_time() < horizon:
-        new = [t for t in tasks if int(t["start_time"]) == sim.get_time()]
-        if new:
-            planner.update_tasks(sim.get_time(), new)
-        sim.time_forward(planner)
+    summary = solve_mapd(map_, agents, tasks, parking, {
+        "mapf_solver_name": "continuous_neural_attf", "heuristic_type": "euclidean", "horizon": horizon,
+        "continuous_neural_attf_options": {"a_star_max_iter": 4000, "alpha": 0.001},
+    }, rng=rng)
     return {
-        "runtime": float(sim.get_algo_time()),
-        "success": planner.get_completed_tasks() == target,
+        "runtime": float(summary["algo_time"]),
+        "success": summary["completed_tasks"] == tasks.target,
         "sweeps": _sweep_query_count(map_),
         "nodes": len(map_.nodes),
     }

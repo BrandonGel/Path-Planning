@@ -9,15 +9,16 @@ import numpy as np
 
 from path_planning.agent import Agent
 from path_planning.common.world.collision_checking.sweep.agent_shape import Rectangle
-from path_planning.multi_agent_planner.decentralized.neural_attf.neural_attf import (
-    NeuralATTF,
+from path_planning.multi_agent_planner.decentralized.continuous_neural_attf.continuous_neural_attf import (
+    ContinuousNeuralATTF as NeuralATTF,
     _Waypoint,
     _with_headings,
 )
-from path_planning.multi_agent_planner.decentralized.neural_attf.simulation import Simulation
+from path_planning.envs.mapd.env import MAPDParallelEnv
+from path_planning.envs.mapd.policies import ContinuousNeuralATTFPolicy as NeuralATTFPolicy
 from path_planning.utils.checker import check_collision_bodies
 from path_planning.utils.util import read_graph_sampler_from_yaml, set_global_seed
-from tests.helpers import MAP_2D
+from tests.helpers import MAP_2D, executor
 
 RECT = Agent(Rectangle(0.8, 0.3), 1.0)       # bounding radius ~0.43: two bounding balls need 0.85 apart
 DISC = Agent.disc(0.3, 1.0)
@@ -104,22 +105,9 @@ class TestExactBackstop(unittest.TestCase):
         map_ = _room_map()
         agents = [{"name": "a", "start": mover[0], "agent": RECT},
                   {"name": "b", "start": resting, "agent": RECT, "yaw": yaw}]
-        sim = Simulation(tasks=[], agents=agents, rng=random.Random(0))
-
-        class _Algo:
-            graph_map = map_
-
-            def __init__(self):
-                self.token = {"agents": {"a": [_Waypoint(q) for q in mover], "b": [_Waypoint(resting)]}}
-
-            def time_forward(self, *a, **k):
-                pass
-
-            def get_token(self):
-                return self.token
-
-        sim.time_forward(_Algo())
-        return sim.actual_paths
+        env = executor(agents, map_)
+        env.step({"a": {"path": [_Waypoint(q) for q in mover]}, "b": {"path": [_Waypoint(resting)]}})
+        return env.schedule()
 
     def test_passing_close_to_a_resting_rectangle_is_not_held(self):
         # The bounding balls would meet (0.5 < 0.85), the bodies do not: the old ball test held it.
@@ -144,21 +132,18 @@ class TestEndToEnd(unittest.TestCase):
         {"task_name": "t3", "start_time": 2, "waypoints": [(11.5, 10.5), (11.5, 4.5)]},
     ]
 
-    def _run(self, bodies, low_level="sipp", delay=0.0, dt=1.0):
+    def _run(self, bodies, delay=0.0, dt=1.0):
         map_ = _room_map(max(b.reach for b in bodies))
         agents = [{"name": f"a{i}", "start": s, "agent": bodies[i % len(bodies)]} for i, s in enumerate(self.STARTS)]
-        planner = NeuralATTF(map_, agents, self.PARKING, heuristic_type="manhattan", low_level=low_level,
-                             timestep_duration=dt)
-        sim = Simulation(tasks=[], agents=agents, delay_probability=delay, rng=random.Random(3),
-                         timestep_duration=dt)
-        while planner.get_completed_tasks() < len(self.TASKS) and sim.get_time() < 150:
-            new = [t for t in self.TASKS if t["start_time"] == sim.get_time()]
-            if new:
-                planner.update_tasks(sim.get_time(), new)
-            sim.time_forward(planner)
-        paths = sim.get_actual_paths()
+        policy = NeuralATTFPolicy(map_, agents, self.PARKING, heuristic_type="manhattan", timestep_duration=dt)
+        env = MAPDParallelEnv(map_, self.TASKS, agents=agents, parking=self.PARKING,
+                              config={"dt": dt, "delay_probability": delay, "horizon": 150, "observations": "none"})
+        obs, infos = env.reset(seed=3)
+        while env.agents:
+            obs, _, _, _, infos = env.step(policy.act(obs, infos, env.world()))
+        paths = env.schedule()
         hits = check_collision_bodies(paths, {a["name"]: a["agent"] for a in agents}, map_, verbose=False)
-        return planner.get_completed_tasks(), hits, paths
+        return env.task_book.completed, hits, paths
 
     def test_rectangles_complete_all_tasks_without_overlap(self):
         done, hits, paths = self._run([RECT])
@@ -171,7 +156,7 @@ class TestEndToEnd(unittest.TestCase):
         self.assertEqual(hits, {})
         self.assertGreater(done, 0)
 
-    def test_grid_low_level_with_rectangles(self):
-        done, hits, _ = self._run([Agent(Rectangle(0.8, 0.3))], low_level="grid")
+    def test_thin_rectangles(self):
+        done, hits, _ = self._run([Agent(Rectangle(0.8, 0.3))])
         self.assertEqual(done, len(self.TASKS))
         self.assertEqual(hits, {})
