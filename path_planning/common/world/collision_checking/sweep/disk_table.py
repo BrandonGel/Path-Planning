@@ -85,18 +85,16 @@ class DiskCollisionTable:
       over ``[t1, t2]``: no start in ``(t1 + lo, t2 + hi)``. None until then.
 
     The arrays are views of the table: do not modify them (vertex ids are 32-bit). ``build_time`` (s), ``n_moves``, ``n_rows`` and
-    ``nbytes`` describe it."""
+    ``nbytes`` describe it. ``save`` / ``load`` keep it in a ``.npz`` file between runs."""
+
+    _SEGMENTS = ("_move_vertices", "_move_edges", "_wait_vertices", "_wait_edges", "_move_departures",
+                 "_wait_departures")
 
     def __init__(self, backend, radius: float, velocity=None, chunk: int = 20000):
         started = time.perf_counter()
         self.radius, self.velocity = float(radius), velocity
         V = self._V = backend.vertex_positions
-        lo, hi = backend.edge_src_array, backend.edge_tgt_array
-        d = np.frombuffer(backend.edge_dir, dtype=np.uint8)
-        src = self._src = np.concatenate([lo[d != EdgeDir.HIGH], hi[d != EdgeDir.LOW]])
-        tgt = self._tgt = np.concatenate([hi[d != EdgeDir.HIGH], lo[d != EdgeDir.LOW]])
-        self._move_index = {move: i for i, move in enumerate(zip(src.tolist(), tgt.tolist()))}
-        self.n_moves = len(src)
+        src, tgt = self._bind_moves(backend)
 
         def swept(paths, hold):
             out = []
@@ -112,6 +110,70 @@ class DiskCollisionTable:
         self._wait_edges = _Segments.of([r[1][:2] for r in waits], (_ID, _ID))
         self._move_departures = self._wait_departures = None
         self.build_time = time.perf_counter() - started
+
+    def _bind_moves(self, backend):
+        """The directed moves of ``backend``'s roadmap, in the table's order: sets ``_src``, ``_tgt``,
+        ``_move_index`` and ``n_moves``."""
+        lo, hi = backend.edge_src_array, backend.edge_tgt_array
+        d = np.frombuffer(backend.edge_dir, dtype=np.uint8)
+        src = self._src = np.concatenate([lo[d != EdgeDir.HIGH], hi[d != EdgeDir.LOW]])
+        tgt = self._tgt = np.concatenate([hi[d != EdgeDir.HIGH], lo[d != EdgeDir.LOW]])
+        self._move_index = {move: i for i, move in enumerate(zip(src.tolist(), tgt.tolist()))}
+        self.n_moves = len(src)
+        return src, tgt
+
+    # ------------------------------------------------------------------ on disk
+    def save(self, path) -> None:
+        """Write the table to ``path`` (``.npz``), with the roadmap it is for (vertex positions and directed
+        moves), which ``load`` checks."""
+        data = {"radius": self.radius, "velocity": np.nan if self.velocity is None else self.velocity,
+                "vertices": self._V, "src": self._src, "tgt": self._tgt, "build_time": self.build_time}
+        edges = {"_move_departures": self._move_edges, "_wait_departures": self._wait_edges}
+        for name in self._SEGMENTS:
+            part = getattr(self, name)
+            if part is None:
+                continue
+            data[f"{name}.ptr"] = part.ptr
+            # exact rows usually list the same edges as the plain rows: their ids are then not written twice
+            shared = name in edges and part.arrays[0] is edges[name].arrays[0]
+            data[f"{name}.shared"] = shared
+            for k, array in enumerate(part.arrays):
+                if not (shared and k < 2):
+                    data[f"{name}.{k}"] = array
+        np.savez(path, **data)
+
+    @classmethod
+    def load(cls, path, backend) -> "DiskCollisionTable":
+        """The table saved at ``path``, for ``backend``'s roadmap. Raises ``ValueError`` if it was built
+        for another roadmap (different vertices or edges)."""
+        with np.load(path, allow_pickle=False) as data:
+            table = cls.__new__(cls)
+            table.radius = float(data["radius"])
+            table.velocity = None if np.isnan(data["velocity"]) else float(data["velocity"])
+            table.build_time = float(data["build_time"])
+            table._V = backend.vertex_positions
+            src, tgt = table._bind_moves(backend)
+            same = (data["vertices"].shape == table._V.shape and np.array_equal(data["vertices"], table._V)
+                    and np.array_equal(data["src"], src) and np.array_equal(data["tgt"], tgt))
+            if not same:
+                raise ValueError(f"{path}: this collision table was built for another roadmap "
+                                 f"({data['vertices'].shape[0]} vertices, {len(data['src'])} moves; the roadmap has "
+                                 f"{len(table._V)} and {len(src)}, or they differ)")
+            edges = {"_move_departures": "_move_edges", "_wait_departures": "_wait_edges"}
+            for name in cls._SEGMENTS:
+                if f"{name}.ptr" not in data:
+                    setattr(table, name, None)
+                    continue
+                arrays, k = [], 0
+                if bool(data[f"{name}.shared"]):
+                    arrays, k = list(getattr(table, edges[name]).arrays[:2]), 2
+                while f"{name}.{k}" in data:
+                    arrays.append(data[f"{name}.{k}"])
+                    k += 1
+                part = _Segments([], *arrays)
+                part.ptr = data[f"{name}.ptr"]
+                setattr(table, name, part)
+        return table
 
     @property
     def exact(self) -> bool:

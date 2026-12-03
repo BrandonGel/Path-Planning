@@ -420,22 +420,42 @@ class GraphSampler(GraphSamplerBase):
         (sweep radius, speed), so fleets with a few disc types can call this once per pair, and are dropped
         when the roadmap changes (the sweep is rebound). Other queries (longer paths, off-roadmap points,
         other radii or speeds, polygons) are swept as before."""
+        sweep_radius, velocity = self._disk_sweep_of(agent, radius, velocity)
+        self._bind_sweep_for_disks()
+        return self.collision_sweep.preprocess_disk_collision(sweep_radius, velocity, chunk, exact)
+
+    @staticmethod
+    def _disk_sweep_of(agent, radius, velocity) -> tuple:
+        """``(sweep radius, speed)`` of the table for ``agent`` (a disc ``Agent`` or a fleet of equal ones)
+        or for discs of ``radius`` at ``velocity``."""
         if agent is not None:
             fleet = [agent] if isinstance(agent, Agent) else list(agent)
             if not fleet or any(a is None or not a.is_ball for a in fleet) or \
                     len({(round(a.reach, 9), a.max_speed) for a in fleet}) != 1:
                 raise ValueError("preprocess_disk_collision is for a fleet of equal discs (one radius + "
                                  "clearance and one speed)")
-            sweep_radius, velocity = 2.0 * fleet[0].reach, fleet[0].max_speed
-        elif radius is not None and radius > 0:
-            sweep_radius = 2.0 * float(radius)
-        else:
-            raise ValueError("preprocess_disk_collision: give a disc Agent or a radius > 0")
+            return 2.0 * fleet[0].reach, fleet[0].max_speed
+        if radius is not None and radius > 0:
+            return 2.0 * float(radius), velocity
+        raise ValueError("preprocess_disk_collision: give a disc Agent or a radius > 0")
+
+    def _bind_sweep_for_disks(self):
         if not self.nodes or len(self.edges) == 0:
-            raise ValueError("preprocess_disk_collision: generate the roadmap first")
+            raise ValueError("the disc collision table needs the roadmap: generate it first")
         self.use_collision_sweep = True
         self.set_collision_sweep()
-        return self.collision_sweep.preprocess_disk_collision(sweep_radius, velocity, chunk, exact)
+
+    def save_disk_collision(self, path, agent=None, radius=None, velocity=None) -> None:
+        """Write the table ``preprocess_disk_collision`` built (same ``agent`` / ``radius`` / ``velocity``)
+        to ``path`` (``.npz``), for ``load_disk_collision``."""
+        self.collision_sweep.save_disk_collision(path, *self._disk_sweep_of(agent, radius, velocity))
+
+    def load_disk_collision(self, path):
+        """Take a table saved by ``save_disk_collision`` instead of building it: the same lookups, without
+        the sweep. It must have been built for this roadmap (same nodes and edges; ``ValueError``
+        otherwise). Like a built table, it is dropped when the roadmap changes. Returns the table."""
+        self._bind_sweep_for_disks()
+        return self.collision_sweep.load_disk_collision(path)
 
     def disc_departures(self, path, radius, velocity=None, agent_velocity=None):
         """``collision_sweep.disc_departures`` (see ``CollisionBase``): exactly when another disc must not

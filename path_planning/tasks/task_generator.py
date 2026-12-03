@@ -123,10 +123,11 @@ class TaskGenerator:
     @classmethod
     def generate(cls, n_tasks: int, frequency: float, *, endpoints=None, start_pairs=None, goal_pairs=None,
                  agents=None, agent_types: dict | None = None, per_release: int = 1, distribution: str = "uniform",
-                 seed: int = 0) -> "TaskGenerator":
+                 seed: int = 0, waypoints=2, type_ratio: dict | None = None) -> "TaskGenerator":
         """``n_tasks`` random tasks (``task0``, ``task1``, ...), in world coordinates, drawn from either
 
-        - ``endpoints``: a pickup and a different delivery point each, or
+        - ``endpoints``: ``waypoints`` different points each, visited in the order drawn (default 2: a
+          pickup and a delivery). ``waypoints``: a number, or ``(min, max)`` for a number drawn per task; or
         - ``start_pairs`` / ``goal_pairs`` (a MAPD map's ``start_locations`` / ``goal_locations``, pairs of
           points): one pair of each, visited ``start[0] -> goal[0] -> goal[1] -> start[1]``.
 
@@ -134,7 +135,11 @@ class TaskGenerator:
         (``distribution="poisson"``: one task at a time, exponential gaps of mean ``1 / frequency``), and
         the run is finished when all are done. ``agents``: the fleet as in a tasks file (a number,
         ``{type: number}`` or a list of agents; None: the caller gives the env its agents);
-        ``agent_types`` as for ``__init__``; ``seed`` seeds the draws (and the starts not given)."""
+        ``agent_types`` as for ``__init__``; ``seed`` seeds the draws (and the starts not given).
+
+        ``type_ratio``: ``{agent type: share}`` of the tasks that only that type may take (``"any"``: the
+        share any agent may take; shares are relative). The counts are exact (largest remainder), and which
+        tasks get which type is random. None: every task is for any agent."""
         if (endpoints is None) == (start_pairs is None and goal_pairs is None):
             raise ValueError("generate: give endpoints, or start_pairs and goal_pairs")
         if endpoints is None and (not start_pairs or not goal_pairs):
@@ -145,16 +150,29 @@ class TaskGenerator:
             raise ValueError(f"generate: distribution must be 'uniform' or 'poisson', got {distribution!r}")
         if n_tasks < 1:
             raise ValueError(f"generate: n_tasks must be >= 1, got {n_tasks!r}")
+        lo, hi = (waypoints, waypoints) if isinstance(waypoints, int) else tuple(waypoints)
+        if not 1 <= lo <= hi:
+            raise ValueError(f"generate: waypoints must be a number >= 1 or (min, max), got {waypoints!r}")
+        if (lo, hi) != (2, 2) and endpoints is None:
+            raise ValueError("generate: waypoints applies to endpoints (start / goal pairs give 4 waypoints)")
+        if endpoints is not None and hi > len(endpoints):
+            raise ValueError(f"generate: tasks of {hi} different waypoints need that many endpoints, "
+                             f"got {len(endpoints)}")
         rng = random.Random(seed)
         points = list(endpoints) if endpoints is not None else None
 
         def draw():
             if points is not None:
-                return rng.sample(points, 2)
+                return rng.sample(points, lo if lo == hi else rng.randint(lo, hi))
             goal, start = rng.choice(goal_pairs), rng.choice(start_pairs)
             return [start[0], goal[0], goal[1], start[1]]
 
-        config = {"tasks": {f"task{i}": [list(p) for p in draw()] for i in range(n_tasks)}, "mode": "singular",
+        tasks = {f"task{i}": [list(p) for p in draw()] for i in range(n_tasks)}
+        if type_ratio:
+            for name, kind in zip(tasks, cls._split_by_ratio(n_tasks, type_ratio, rng)):
+                if kind != "any":
+                    tasks[name] = {"goals": tasks[name], "types": [kind]}
+        config = {"tasks": tasks, "mode": "singular",
                   "frequency": frequency, "per_release": per_release, "order": "sequential"}
         if agents is not None:
             config["agents"] = agents
@@ -165,6 +183,20 @@ class TaskGenerator:
                 arrival += rng.expovariate(frequency)
                 stream._times.append(arrival)
         return stream
+
+    @staticmethod
+    def _split_by_ratio(n: int, ratio: dict, rng) -> list:
+        """``n`` labels, each key of ``ratio`` as often as its share says (largest remainder), shuffled."""
+        if any(not isinstance(share, (int, float)) or share < 0 for share in ratio.values()) or sum(ratio.values()) <= 0:
+            raise ValueError(f"generate: type_ratio needs shares >= 0 with a positive sum, got {ratio!r}")
+        total = float(sum(ratio.values()))
+        exact = {kind: n * share / total for kind, share in ratio.items()}
+        counts = {kind: int(x) for kind, x in exact.items()}
+        for kind in sorted(exact, key=lambda k: (counts[k] - exact[k], str(k)))[:n - sum(counts.values())]:
+            counts[kind] += 1
+        labels = [kind for kind, count in counts.items() for _ in range(count)]
+        rng.shuffle(labels)
+        return labels
 
     @classmethod
     def from_list(cls, tasks: list) -> "TaskGenerator":
