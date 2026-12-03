@@ -6,7 +6,7 @@ Reads the map, agents and ``start_locations`` / ``goal_locations`` /
 (its predefined ``tasks`` are ignored), samples a continuous PRM roadmap, and runs
 the token-passing planner with a radius-``agent_radius`` disk footprint. Agent–agent
 clearance is computed as the set of graph nodes each disk covers via the map's CGAL
-swept-collision query (see ``NeuralATTF._covered_nodes``); static clearance comes
+swept-collision query (see ``ContinuousNeuralATTF._covered_nodes``); static clearance comes
 from obstacle inflation.
 
 Because PRM nodes are sampled (not on a grid), the task/parking/agent endpoints are
@@ -100,7 +100,7 @@ def _run_continuous(
         out_dir_yaml=out_dir_yaml,
         make_gif=make_gif,
         velocity=velocity,
-        low_level="sipp",
+        solver="continuous_neural_attf",
         extra_summary={
             "map_yaml": map_yaml,
             "n_tasks": n_tasks,

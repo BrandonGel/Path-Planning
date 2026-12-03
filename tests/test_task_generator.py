@@ -272,7 +272,8 @@ class TestRuns(unittest.TestCase):
             "fetch": [[7.5, 6.5], [1.5, 6.5]], "drop": [4.5, 4.5]}, **config}, self.types, random.Random(3))
         agents = generator.agents(self.map)
         summary = solve_mapd(self.map, agents, generator, self.PARKING,
-                             {"heuristic_type": "manhattan", "horizon": 400, **options})
+                             {"mapf_solver_name": "continuous_neural_attf", "heuristic_type": "manhattan",
+                              "horizon": 400, **options})
         return generator, agents, summary
 
     def test_lifelong_singular_with_a_type_limit(self):
@@ -282,9 +283,10 @@ class TestRuns(unittest.TestCase):
         self.assertEqual(set(summary["completed_tasks_times"]), {"haul", "fetch", "drop"})
 
     def test_only_an_allowed_type_takes_a_limited_task(self):
-        from path_planning.multi_agent_planner.decentralized.neural_attf.neural_attf import NeuralATTF
+        from path_planning.multi_agent_planner.decentralized.continuous_neural_attf import (
+            ContinuousNeuralATTF as NeuralATTF)
         agents = TaskGenerator({"agents": {"amr": 2, "cart": 1}}, self.types, random.Random(3)).agents(self.map)
-        planner = NeuralATTF(self.map, agents, self.PARKING, low_level="sipp")
+        planner = NeuralATTF(self.map, agents, self.PARKING)
         planner.update_tasks(0, [{"task_name": "haul", "start_time": 0, "waypoints": [(1.5, 1.5)], "types": ["cart"]},
                                  {"task_name": "mine", "start_time": 0, "waypoints": [(2.5, 2.5)], "agent": "agent1"}])
         idle = {a["name"]: [a["start"]] for a in agents}

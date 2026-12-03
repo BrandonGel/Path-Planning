@@ -274,7 +274,6 @@ def _run_tasks(
         out_dir_figs=out_dir_figs,
         out_dir_yaml=out_dir_yaml,
         make_gif=make_gif,
-        low_level="sipp" if bodied else "grid",
         time_limit=time_limit,
         extra_summary={"map_yaml": map_yaml, "tasks_yaml": tasks_yaml, "agents_yaml": agents_yaml,
                        "task_mode": generator.mode, "agent_types": {a["name"]: a["type"] for a in agents}},
@@ -307,7 +306,7 @@ def _solve_and_save(
     out_dir_yaml: str,
     make_gif: bool,
     velocity: float = 0.0,
-    low_level: str = "grid",
+    solver: str | None = None,
     delay_probability: float = 0.0,
     extra_summary: dict | None = None,
     agent: Agent | None = None,
@@ -325,12 +324,16 @@ def _solve_and_save(
     ``TaskGenerator`` (``generate`` / ``from_list`` / ``from_yaml``); agents that carry their own
     ``"agent"`` keep it.
     ``time_limit``: wall seconds (None: the horizon only).
+    ``solver``: ``"neural_attf"`` (grid, point particles) or ``"continuous_neural_attf"`` (SIPP; bodies or a
+    continuous roadmap); default: whichever the run needs.
     """
+    if solver is None:
+        bodied = agent is not None or agent_radius > 0 or any(a.get("agent") is not None for a in agents)
+        solver = "continuous_neural_attf" if bodied or not use_discrete_space else "neural_attf"
     config = {
-        "agent": agent, "agent_radius": agent_radius, "agent_velocity": velocity,
+        "mapf_solver_name": solver, "agent": agent, "agent_radius": agent_radius, "agent_velocity": velocity,
         "heuristic_type": "manhattan" if use_discrete_space else "euclidean",
-        "low_level": low_level, "horizon": horizon, "delay_probability": delay_probability,
-        "time_limit": time_limit,
+        "horizon": horizon, "delay_probability": delay_probability, "time_limit": time_limit,
     }
     summary = solve_mapd(map_, agents, tasks, parking_pts, config, rng=rng)
     print(

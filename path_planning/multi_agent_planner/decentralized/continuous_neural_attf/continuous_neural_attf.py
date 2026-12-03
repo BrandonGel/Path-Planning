@@ -1,32 +1,27 @@
 """
-Neural-ATTF (Adaptive Token-Passing for Task assignment + Neural STA*) on
-arbitrary graphs.
+Continuous Neural-ATTF: token passing with a continuous-time SIPP low level, for point agents and agents
+with bodies, on any roadmap.
 
-This is a refactor of the original lattice-grid implementation (see
-``~/Documents/code/Neural_ATTF/Simulation/ATTF.py``) so that the same
-token-passing logic operates on any roadmap exposed by
-``path_planning.common.environment.map.graph_sampler.GraphSampler`` — discrete
-grid, PRM, CDT, RRG, etc.
+It grew out of Neural-ATTF (https://github.com/BrandonGel/Neural-ATTF; its grid / point-particle form is
+``decentralized/neural_attf``): the same token passing (task assignment, parking, deadlock recovery), with
+the time-stepped grid A* replaced by safe-interval path planning (``centralized/sipp``) so that it works on
+any roadmap of a ``GraphSampler`` (grid, PRM, CDT, RRG, ...) and for bodies of any shape and speed.
 
-Spatial primitives are point tuples taken from ``Node.current``. Obstacles are
-checked through ``graph_map.in_collision``. The heuristic is Euclidean
-over node points. The neural-encoder guidance path is optional and goes through
-a ``GridOverlay`` so the U-Net can still run on non-grid graphs (the encoder
-itself stays 2D-image-based).
+Spatial primitives are point tuples taken from ``Node.current``. Plans are in continuous time and committed
+one waypoint per simulation tick (``_resample_by_time``); a waypoint remembers the roadmap vertices passed
+within its tick and when (``_Waypoint.via`` / ``via_t``). The MAPD environment (``path_planning.envs.mapd``)
+executes them (``ContinuousNeuralATTFPolicy``).
 """
 
 from __future__ import annotations
 
 import math
-import time
 from collections import defaultdict, deque
 from typing import Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
 from path_planning.common.environment.map.graph_sampler import GraphSampler
-from path_planning.multi_agent_planner.decentralized.neural_attf.cbs import Environment
-from path_planning.multi_agent_planner.decentralized.neural_attf.grid_overlay import GridOverlay
 from path_planning.multi_agent_planner.centralized.sipp.graph_generation import cached_collision_sweep
 from path_planning.multi_agent_planner.centralized.sipp.sipp import SippPlanner
 from path_planning.multi_agent_planner.centralized.cbs.data_types import (
@@ -34,11 +29,6 @@ from path_planning.multi_agent_planner.centralized.cbs.data_types import (
 )
 from path_planning.multi_agent_planner.sweep_cache import shared_sweep_cache
 from path_planning.agent import Agent
-
-try:
-    import torch  # type: ignore
-except ImportError:  # torch is only required when encoder is supplied
-    torch = None  # type: ignore
 
 
 def _as_point(p) -> Tuple[float, ...]:
@@ -117,37 +107,6 @@ def _point_segment_dist(p, a, b) -> float:
     return math.dist(p, [x + s * c for x, c in zip(a, ab)])
 
 
-class _ShiftedMoving:
-    """The grid low level's moving-obstacle lookup for point particles, ``(x, y, k) -> owner``, read
-    ``offset`` steps ahead in a table kept by path index (see ``NeuralATTF._point_moving_table``): what
-    :meth:`NeuralATTF.get_moving_obstacles_agents` returns for ``time_start=offset``, without building it."""
-
-    __slots__ = ("cells", "rests", "offset")
-
-    def __init__(self, cells, rests, offset):
-        self.cells, self.rests, self.offset = cells, rests, int(offset)
-
-    def _owner(self, key):
-        x, y, k = key
-        i = k + self.offset
-        owners = self.cells.get((x, y, i))
-        if owners:
-            return owners[-1]
-        for owner, n in reversed(self.rests.get((x, y, i), ())):
-            if n > self.offset:          # a path no longer than the offset is not moving any more
-                return owner
-        return None
-
-    def __contains__(self, key):
-        return self._owner(key) is not None
-
-    def __getitem__(self, key):
-        owner = self._owner(key)
-        if owner is None:
-            raise KeyError(key)
-        return owner
-
-
 def _via_fracs_from(prev, wp):
     """Tick fractions of ``wp``'s vias: its own ``via_t`` when it carries one, else
     arc-length fractions of the polyline ``prev -> vias -> wp`` (constant speed)."""
@@ -167,26 +126,21 @@ def _via_fracs_from(prev, wp):
     return out
 
 
-class NeuralATTF:
+class ContinuousNeuralATTF:
     def __init__(
         self,
         graph_map: GraphSampler,
         agents: List[dict],
         non_task_endpoints: Sequence[Sequence[float]],
         a_star_max_iter: int = 4000,
-        encoder=None,
-        grid_overlay: Optional[GridOverlay] = None,
         alpha: float = 0.001,
         num_goal_wait_steps: int = 0,
         heuristic_type: str = "euclidean",
         deadlock_radius: float = 2.0,
-        low_level: str = "grid",
-        device: str = "cpu",
         sipp_time_limit: float | None = None,
         timestep_duration: float = 1.0,
         park_retry_cooldown: int = 3,
         parking_goal_clearance: float = 0.0,
-        sipp_obstacle_horizon: float | None = None,
         sipp_clearance_margin: float = 0.005,
         exact_edges: bool = False,
     ):
@@ -194,17 +148,17 @@ class NeuralATTF:
         a body, ``"agent"`` (an ``Agent``: any 2D / 3D shape, ``clearance``, ``max_speed``), optionally a start
         ``yaw`` (+ ``pitch`` in 3D, degrees). No ``"agent"`` anywhere: point particles; mixing raises.
 
-        Everything about a body comes from its ``Agent``. The SIPP low level plans the exact shapes (a body
-        faces along each move and keeps its heading while waiting) and the speed (``max_speed``; None: one
-        time unit per move). The bookkeeping around it (resting footprints, parking and escape choices, the
-        grid low level's obstacles, the pre-move to the roadmap) treats each body as its bounding ball
-        (radius + clearance), which is cautious for polygons."""
+        Everything about a body comes from its ``Agent``. SIPP plans the exact shapes (a body faces along
+        each move and keeps its heading while waiting) and the speed (``max_speed``; None: one time unit
+        per move). The bookkeeping around it (resting footprints, parking and escape choices, the pre-move
+        to the roadmap) treats each body as its bounding ball (radius + clearance), which is cautious for
+        polygons.
+
+        ``a_star_max_iter``: SIPP's expansion budget per call (at least 10 per node). ``alpha``: weight of
+        the Euclidean term of the ``"manhattan_euclidean"`` heuristic."""
         self.graph_map = graph_map
         self.agents = agents
         self.assigned_tasks = set()
-        self.encoder = encoder
-        self.grid_overlay = grid_overlay
-        self.encoder_time = 0.0            # wall seconds in the encoder (cost maps), over the run
         self.alpha = alpha
         self.num_goal_wait_steps = num_goal_wait_steps
         self.heuristic_type = heuristic_type
@@ -217,8 +171,6 @@ class NeuralATTF:
         if any(with_body) and not all(with_body):
             raise ValueError('Neural-ATTF: every agent dict needs an "agent" (an Agent) once any of them has one')
         self._max_reach = max((b.reach for b in self.bodies.values() if b is not None), default=0.0)
-        self.low_level = low_level
-        self.device = device
         # Wall-clock cap (s) per SIPP low-level call; None = unbounded (stops only
         # at the iteration cap). Real seconds each simulation step represents. SIPP
         # schedules are resampled once per timestep (see _resample_by_time), so the
@@ -235,12 +187,6 @@ class NeuralATTF:
         # delivery goal, so finished agents leave congested destination regions instead of
         # resting there and walling off the corridor for later tasks. 0 disables the rule.
         self.parking_goal_clearance = float(parking_goal_clearance)
-        # Fallback resting horizon (s) for other agents in SIPP. Normally unused:
-        # _other_agent_schedules assigns every other agent an explicit horizon - a moving
-        # agent's final waypoint is held for exactly one timestep (it is reassigned to a
-        # task or a parking spot at the next time_forward), while an idle, unassigned
-        # agent (committed path of length 1) blocks its footprint until it is moved.
-        self.sipp_obstacle_horizon = sipp_obstacle_horizon
         # Extra clearance (world units) each body gets in SIPP on top of its own. The
         # sweep clears two bodies at exactly touching distance and the solution checker
         # flags touching as a collision, so tangential passes would sit on the threshold.
@@ -252,10 +198,9 @@ class NeuralATTF:
         # Point particles cover only the node they stand on.
         self._node_kdtree = None       # nearest-node snap (built from graph_map.nodes)
         self._node_kdtree_n = -1
-        if self._max_reach > 0 or self.low_level == "sipp":
-            # SIPP / body coverage both rely on the collision sweep.
-            self.graph_map.use_collision_sweep = True
-            self.graph_map.set_collision_sweep()
+        # SIPP and the bodies' footprints both rely on the collision sweep.
+        self.graph_map.use_collision_sweep = True
+        self.graph_map.set_collision_sweep()
 
         non_task_endpoints = [tuple(p) for p in non_task_endpoints]
         if len(agents) > len(non_task_endpoints):
@@ -269,11 +214,6 @@ class NeuralATTF:
         # Cached extent for fallback "idle" cost used in find_closest_agent.
         bounds = np.asarray(graph_map.bounds, dtype=float)
         self._extent = float(np.sum(bounds[:, 1] - bounds[:, 0]))
-
-        # Grid low level, point particles: every committed path by step, kept up to date path by path
-        # (see _point_moving_table), and the map's static collision answers per point.
-        self._mv_cells, self._mv_rests, self._mv_paths = {}, {}, {}
-        self._static_blocked, self._static_key = {}, None
 
         self.token: dict = {}
         self.init_token()
@@ -291,7 +231,7 @@ class NeuralATTF:
         self.token["occupied_non_task_endpoints"] = set()
         self.token["delayed_agents"] = []
         # agent -> static roadmap route of a task leg that could not be planned this
-        # step (SIPP mode); idle agents resting on it are nudged aside like blockers
+        # step; idle agents resting on it are nudged aside like blockers
         # of a committed path (see _reroute_interfering_idle_agents).
         self.token["blocked_routes"] = {}
         self.token["delayed_agents_to_reach_task_start"] = []
@@ -515,88 +455,6 @@ class NeuralATTF:
                     covered.add(tuple(self.graph_map.nodes[int(i)].current))
         return covered
 
-    def get_moving_obstacles_agents(self, agents, time_start: int, planner=None) -> dict:
-        """``{(x, y, k): owner}``: the nodes each moving agent covers at step ``k`` after ``time_start``,
-        for ``planner``'s body (None: the largest)."""
-        obstacles: dict = {}
-        for name, path in agents.items():
-            if len(path) > time_start and len(path) > 1:
-                for i in range(time_start, len(path)):
-                    k = i - time_start
-                    # Cover the swept motion arriving at this timestep (body-aware,
-                    # graph-node footprint) rather than crude grid offsets.
-                    prev = path[i - 1] if i >= 1 else path[i]
-                    for c in self._covered_nodes(prev, path[i], name, planner):
-                        obstacles[(c[0], c[1], k)] = name
-                    if i == len(path) - 1:
-                        for c in self._covered_nodes(path[i], path[i], name, planner):
-                            obstacles[(c[0], c[1], k + 1)] = name
-        return obstacles
-
-    def _point_moving_table(self):
-        """``(cells, rests)`` for :class:`_ShiftedMoving` (point particles): ``cells[(x, y, i)]`` lists the
-        agents whose committed path is at ``(x, y)`` at index ``i``, ``rests[(x, y, len(path))]`` the
-        ``(agent, len(path))`` resting there after its path ends (moving paths only, len > 1). Updated
-        for the paths replaced since the last call: committed paths are only ever replaced, never
-        changed in place, so an unchanged path is the same list."""
-        cells, rests, seen = self._mv_cells, self._mv_rests, self._mv_paths
-        paths = self.token["agents"]
-
-        def entries(path):
-            last = path[-1]
-            return ([((float(p[0]), float(p[1]), i)) for i, p in enumerate(path)],
-                    (float(last[0]), float(last[1]), len(path)))
-
-        def drop(name, path):
-            if len(path) > 1:
-                keys, rest = entries(path)
-                for key in keys:
-                    owners = cells[key]
-                    owners.remove(name)
-                    if not owners:
-                        del cells[key]
-                kept = [e for e in rests[rest] if e[0] != name]
-                if kept:
-                    rests[rest] = kept
-                else:
-                    del rests[rest]
-
-        for name in [n for n in seen if n not in paths]:
-            drop(name, seen.pop(name))
-        for name, path in paths.items():
-            old = seen.get(name)
-            if old is path:
-                continue
-            if old is not None:
-                drop(name, old)
-            if len(path) > 1:
-                keys, rest = entries(path)
-                for key in keys:
-                    cells.setdefault(key, []).append(name)
-                rests.setdefault(rest, []).append((name, len(path)))
-            seen[name] = path
-        return cells, rests
-
-    def _static_cache(self) -> dict:
-        """The ``{point: in_collision}`` cache for the grid low level (reset if the map's inflation changes)."""
-        key = (id(self.graph_map), getattr(self.graph_map, "inflation_radius", None))
-        if key != self._static_key:
-            self._static_blocked, self._static_key = {}, key
-        return self._static_blocked
-
-    def get_idle_obstacles_agents(self, agents_paths, delayed_agents, planner=None) -> set:
-        """The nodes resting (idle, parked or delayed) agents cover, for ``planner``'s body (None: the
-        largest)."""
-        obstacles: set = set()
-        for name, path in agents_paths.items():
-            last = path[-1]
-            if len(path) == 1 or last in self.non_task_endpoints:
-                obstacles |= self._covered_nodes(last, last, name, planner)
-        for agent_name in delayed_agents:
-            pos = self.token["agents"][agent_name][0]
-            obstacles |= self._covered_nodes(pos, pos, agent_name, planner)
-        return obstacles
-
     # ------------------------------------------------------------- idle plan
 
     def check_safe_idle(self, agent_pos, agent_name) -> bool:
@@ -617,14 +475,10 @@ class NeuralATTF:
             return False
         return True
 
-    def _blocks_pending_task(self, endpoint) -> bool:
-        """True if ``endpoint`` lies on (or within the largest bounding-ball gap of) any pending or
-        assigned task waypoint. Parking there would let the resting agent's footprint occupy a task
-        pickup/goal and permanently block that leg, so such endpoints are avoided."""
-        return self._blocks_pending_tasks([endpoint])[0]
-
     def _blocks_pending_tasks(self, endpoints) -> list:
-        """:meth:`_blocks_pending_task` for each of ``endpoints`` (the waypoints gathered once)."""
+        """For each of ``endpoints``: whether it lies on (or within the largest bounding-ball gap of) a
+        waypoint of a pending or assigned task. Parking there would let the resting agent's footprint
+        occupy a task pickup / goal and block that leg, so such endpoints are avoided."""
         pts = [wp for task in self.token["tasks"].values() for wp in task]
         pts += list(self.get_agents_to_tasks_starts_goals())
         if not pts or not endpoints:
@@ -763,75 +617,32 @@ class NeuralATTF:
     def get_token(self):
         return self.token
 
-    # ------------------------------------------------------------- A* driver
+    # ------------------------------------------------------------ low level
 
-    def plan(
-        self, agent_name, start, goal, all_idle_agents, all_delayed_agents, cost_map, offset_steps: int,
-        rest_forever: bool = False,
-        final_leg: bool = False,
-        heading=None,
-    ):
-        """Low-level plan ``start -> goal`` for one agent: ``{agent_name: [_Waypoint, ...]}``, each
-        carrying the heading there (see :func:`_with_headings`), or False.
+    def plan(self, agent_name, start, goal, offset_steps: int = 0, rest_forever: bool = False,
+             final_leg: bool = False, heading=None):
+        """Low-level plan ``start -> goal`` for one agent: ``{agent_name: [_Waypoint, ...]}``, one per tick,
+        each carrying the heading there (see :func:`_with_headings`), or False.
 
-        ``offset_steps`` is the tick at which this leg starts relative to now (0 for a leg
-        starting immediately; the running offset for later legs of a multi-waypoint
-        task). ``rest_forever`` marks a leg whose end is a permanent rest (parking,
-        deadlock relocation, idle reroute): SIPP then only accepts a goal whose safe
-        interval is unbounded, so no already-committed path crosses the resting spot.
-        Task legs leave it False - the agent rests one tick and is reassigned;
-        ``final_leg`` marks the last leg of a task route, whose goal must then stay
-        safe through that one-tick hold (see :meth:`_plan_sipp`). ``heading`` is the
-        heading the agent faces at ``start`` (default: the one it faces now).
-        """
+        ``offset_steps`` is the tick at which this leg starts relative to now (0 for a leg starting
+        immediately; the running offset for later legs of a multi-waypoint task). ``rest_forever`` marks
+        a leg whose end is a permanent rest (parking, deadlock relocation, idle reroute): SIPP then only
+        accepts a goal whose safe interval is unbounded, so no already-committed path crosses the
+        resting spot. Task legs leave it False: the agent rests one tick and is reassigned;
+        ``final_leg`` marks the last leg of a task route, whose goal must then stay safe through that
+        one-tick hold (see :meth:`_plan_sipp`). ``heading`` is the heading the agent faces at ``start``
+        (default: the one it faces now)."""
         start = tuple(start)
         goal = tuple(goal)
         if heading is None:
             heading = self._heading(agent_name)
-        if self.low_level == "sipp":
-            # Continuous-time, interval-based, body-aware low-level planning.
-            # cost_map is grid-only.
-            points = self._plan_sipp(
-                agent_name, start, goal, offset_steps=int(offset_steps), rest_forever=rest_forever,
-                final_leg=final_leg, heading=heading,
-            )
-        else:
-            points = self._plan_grid(agent_name, start, goal, all_idle_agents, all_delayed_agents, cost_map,
-                                     offset_steps)
+        points = self._plan_sipp(agent_name, start, goal, offset_steps=int(offset_steps),
+                                 rest_forever=rest_forever, final_leg=final_leg, heading=heading)
         if not points:
             return False
         return {agent_name: _with_headings(points, heading)}
 
-    def _plan_grid(self, agent_name, start, goal, all_idle_agents, all_delayed_agents, cost_map, offset_steps):
-        """The grid low level (time-stepped A* around the other agents' footprints): the path's points, or
-        None."""
-        if self._max_reach <= 0:          # point particles: the shared step table, read at this offset
-            moving = _ShiftedMoving(*self._point_moving_table(), offset_steps)
-        else:
-            moving = self.get_moving_obstacles_agents(self.token["agents"], offset_steps, agent_name)
-        idle = self.get_idle_obstacles_agents(all_idle_agents, all_delayed_agents, agent_name)
-        agents = [{"name": agent_name, "start": start, "goal": goal}]
-        heur = self.heuristic_type if self.heuristic_type in {"manhattan", "euclidean"} else "euclidean"
-        # Scale A* budget with graph size so larger maps still terminate within
-        # admissible-heuristic time-expanded search depth.
-        budget = max(int(self.a_star_max_iter), 10 * len(self.graph_map.nodes))
-        env = Environment(
-            self.graph_map,
-            agents,
-            obstacles=idle,
-            moving_obstacles=moving,
-            astar_max_iterations=budget,
-            heuristic_type=heur,
-            cost_map=cost_map,
-            alpha=self.alpha,
-            static_blocked=self._static_cache(),
-        )
-        if env.ignore_agent_dict.get(agent_name, False):
-            return None
-        solution, _ = env.compute_solution()
-        return [s.location.point for s in solution[agent_name]] if solution else None
-
-    # ----------------------------------------------------- SIPP (continuous t)
+    # ------------------------------------------------- SIPP (continuous time)
 
     def _node_tree(self):
         """KD-tree over ``graph_map.nodes``, rebuilt when the node count changes (call with nodes present)."""
@@ -930,8 +741,6 @@ class NeuralATTF:
         roadmap route avoiding every other idle agent's (forever-blocked) footprint.
         Used before expensive low-level calls that would otherwise exhaust their
         iteration budget on an unreachable goal."""
-        if self.low_level != "sipp":
-            return True
         goal = tuple(goal)
         blocked = self._idle_blocked_nodes(agent_name, tuple(start))
         blocked.discard(self._snap_to_node(goal))
@@ -1258,7 +1067,7 @@ class NeuralATTF:
             }
             if covering:
                 print(
-                    f"[NeuralATTF] {agent_name} starts inside idle {sorted(covering)}; "
+                    f"[ContinuousNeuralATTF] {agent_name} starts inside idle {sorted(covering)}; "
                     "planning escape ignoring them"
                 )
                 solution, info = build(exclude=covering).compute_plan()
@@ -1343,9 +1152,7 @@ class NeuralATTF:
 
     # ---------------------------------------------------- safe-idle dispatch
 
-    def go_to_closest_non_task_endpoint(
-        self, agent_name, agent_pos, all_idle_agents, all_delayed_agents, _cost_map=None
-    ):
+    def go_to_closest_non_task_endpoint(self, agent_name, agent_pos):
         """Route a stuck/idle agent to its nearest free parking endpoint.
 
         Returns ``True`` when the agent is already parked or a path was committed,
@@ -1360,13 +1167,10 @@ class NeuralATTF:
         target = self.get_closest_non_task_endpoint(agent_pos)
         path = None
         if self._statically_reachable(agent_name, agent_pos, target):
-            path = self.plan(
-                agent_name, agent_pos, target, all_idle_agents, all_delayed_agents, None, 0,
-                rest_forever=True,
-            )
+            path = self.plan(agent_name, agent_pos, target, rest_forever=True)
         if not path:
             print(f"Solution to non-task endpoint not found for {agent_name}; trying deadlock recovery.")
-            self.deadlock_recovery(agent_name, agent_pos, all_idle_agents, all_delayed_agents, self.deadlock_radius)
+            self.deadlock_recovery(agent_name, agent_pos, self.deadlock_radius)
             return False
         self.update_ends(agent_pos, agent_name)
         self.token["occupied_non_task_endpoints"].add(tuple(target))
@@ -1461,7 +1265,7 @@ class NeuralATTF:
         candidates.sort(key=lambda x: x[0])
         return [c for _, c in candidates]
 
-    def deadlock_recovery(self, agent_name, agent_pos, all_idle_agents, all_delayed_agents, r: float):
+    def deadlock_recovery(self, agent_name, agent_pos, r: float):
         self.token["deadlock_count_per_agent"][agent_name] += 1
         if self.token["deadlock_count_per_agent"][agent_name] < 2:
             return
@@ -1470,67 +1274,18 @@ class NeuralATTF:
         if not candidates:
             print(f"Deadlock recovery: no non-interfering nearby node for {agent_name}; staying put.")
             return
-        # Try candidates nearest-first; commit the first whose trajectory also
-        # plans collision-free (SIPP/A* treat other agents' paths as dynamic
-        # obstacles, so a successful plan == no interference).
+        # Try candidates nearest-first; commit the first whose trajectory also plans (SIPP treats the
+        # other agents' paths as dynamic obstacles, so a plan means no interference).
         for target in candidates:
             if not self._statically_reachable(agent_name, agent_pos, target):
                 continue
-            path = self.plan(
-                agent_name, agent_pos, target, all_idle_agents, all_delayed_agents, None, 0,
-                rest_forever=True,
-            )
+            path = self.plan(agent_name, agent_pos, target, rest_forever=True)
             if not path:
                 continue
             self.update_ends(agent_pos, agent_name)
             self.token["agents"][agent_name] = path[agent_name]
             return
         print(f"Deadlock recovery: no collision-free escape for {agent_name}.")
-
-    # ----------------------------------------------- neural cost-map (option)
-
-    def _maybe_compute_cost_maps(self, valid_pairs) -> Optional[dict]:
-        """Run the U-Net encoder on a 2-channel image (the maze, and one leg's two end cells) per leg of
-        every (agent, task) pair: ``agent -> waypoint 0 -> waypoint 1 -> ...``.
-
-        Returns ``{agent: [lookup per leg, in order]}`` (point-callable cost maps), or None when the
-        encoder is not configured.
-        """
-        if self.encoder is None or self.grid_overlay is None or not valid_pairs or torch is None:
-            return None
-
-        overlay = self.grid_overlay
-        h, w = overlay.shape
-        device = self.device
-        legs = []                                   # (agent, leg start, leg end)
-        for agent_name, _, task, _ in valid_pairs:
-            pts = [self.token["agents"][agent_name][0]] + [tuple(p) for p in task]
-            legs += [(agent_name, pts[i], pts[i + 1]) for i in range(len(pts) - 1)]
-        if not legs:
-            return None
-
-        # Start from the static obstacle maze; mask out idle-agent occupied cells.
-        maze_np = overlay.maze.copy()
-        for o in self.get_idle_obstacles_agents(self.token["agents"], self.token["delayed_agents"]):
-            ci, cj = overlay.point_to_cell(o)
-            maze_np[ci, cj] = 0.0
-        maze = torch.tensor(maze_np, device=device).unsqueeze(0).unsqueeze(0).float()
-
-        start_goals = torch.zeros((len(legs), 1, h, w), device=device)
-        for k, (_, a, b) in enumerate(legs):
-            for p in (a, b):
-                ci, cj = overlay.point_to_cell(p)
-                start_goals[k, 0, ci, cj] = 1
-
-        batch = torch.cat([maze.expand(len(legs), -1, -1, -1), start_goals], dim=1)
-        t0 = time.perf_counter()
-        with torch.no_grad():
-            cost_maps = self.encoder(batch).squeeze(1).detach().cpu().numpy()
-        self.encoder_time += time.perf_counter() - t0
-        out = defaultdict(list)
-        for k, (agent_name, _, _) in enumerate(legs):
-            out[agent_name].append(overlay.make_cost_map_lookup(cost_maps[k]))
-        return dict(out)
 
     # -------------------------------------------------------- main step loop
 
@@ -1541,14 +1296,11 @@ class NeuralATTF:
         rest = wps[int(entry.get("next_wp", 0)):]
         return rest if rest else [tuple(entry["goal"])]
 
-    def _plan_task_route(
-        self, agent_name, agent_pos, waypoints, all_idle_agents, all_delayed_agents, cost_maps=None
-    ):
+    def _plan_task_route(self, agent_name, agent_pos, waypoints):
         """Plan ``agent_pos -> waypoints[0] -> waypoints[1] -> ...`` as a chain of
         low-level segments and join them into one committed position list.
 
-        ``cum`` is the tick each leg starts at (one committed waypoint == one tick,
-        for both low levels), so every leg is checked against the other agents'
+        ``cum`` is the tick each leg starts at (one committed waypoint == one tick), so every leg is checked against the other agents'
         paths at the right time; each non-final segment drops its last point when
         joined (it equals the next segment's first point). Returns
         ``(joined_or_None, legs_attempted)``.
@@ -1558,13 +1310,9 @@ class NeuralATTF:
         cum = 0
         heading = None   # each leg starts facing the way the previous one ended (the first: as now)
         for i, wp in enumerate(waypoints):
-            cost_map = cost_maps[i] if cost_maps is not None and i < len(cost_maps) else None
             if not self._statically_reachable(agent_name, seg_start, wp):
                 return None, i + 1  # sealed off by idle footprints: SIPP would only burn its budget
-            seg = self.plan(
-                agent_name, seg_start, wp, all_idle_agents, all_delayed_agents, cost_map, cum,
-                final_leg=(i == len(waypoints) - 1), heading=heading,
-            )
+            seg = self.plan(agent_name, seg_start, wp, cum, final_leg=(i == len(waypoints) - 1), heading=heading)
             if not seg:
                 return None, i + 1
             heading = seg[agent_name][-1].yaw
@@ -1599,13 +1347,9 @@ class NeuralATTF:
         pos = _Waypoint(here, yaw=self._heading(name))   # without the vias of the tick that reached it
         self.token["agents"][name] = [pos]
         self.token["n_replans"] += 1
-        all_idle_agents = {k: v for k, v in self.token["agents"].items() if k != name}
-        all_delayed_agents = [a for a in self.token["delayed_agents"] if a != name]
         entry = self.token["agents_to_tasks"].get(name)
         if entry and entry.get("task_name") != "safe_idle":
-            joined, _ = self._plan_task_route(
-                name, pos, self._remaining_waypoints(entry), all_idle_agents, all_delayed_agents
-            )
+            joined, _ = self._plan_task_route(name, pos, self._remaining_waypoints(entry))
             if joined is not None:
                 self.token["agents"][name] = joined
                 entry["predicted_cost"] = len(joined)
@@ -1613,7 +1357,7 @@ class NeuralATTF:
         if entry:
             self.token["occupied_non_task_endpoints"].discard(tuple(entry["goal"]))
             self.token["agents_to_tasks"].pop(name, None)
-        self.go_to_closest_non_task_endpoint(name, pos, all_idle_agents, all_delayed_agents)
+        self.go_to_closest_non_task_endpoint(name, pos)
 
     def time_forward(self, t: int, position: dict, delayed_agents: List[str], agents_size=None):
         if agents_size is not None:
@@ -1666,33 +1410,22 @@ class NeuralATTF:
         available_tasks = {
             name: task for name, task in self.token["tasks"].items() if name not in self.assigned_tasks
         }
-        assigned_pairs, valid_pairs = self.find_closest_agent(available_tasks, idle_agents, self.token)
-        cost_lookups = self._maybe_compute_cost_maps(valid_pairs)
+        assigned_pairs, _ = self.find_closest_agent(available_tasks, idle_agents, self.token)
 
         # 4) plan each assigned pair
         while len(idle_agents) > 0:
             agent_name, closest_task_name, closest_task, _ = assigned_pairs.popleft()
 
-            all_idle_agents = {k: v for k, v in self.token["agents"].items() if k != agent_name}
-            all_delayed_agents = [a for a in self.token["delayed_agents"] if a != agent_name]
             agent_pos = idle_agents.pop(agent_name)[0]
 
             if closest_task:
-                # Plan the multi-leg route agent_pos -> wp0 -> wp1 -> ... (see
-                # _plan_task_route). Cost maps are consumed per segment when an
-                # encoder is configured (None otherwise).
+                # Plan the multi-leg route agent_pos -> wp0 -> wp1 -> ... (see _plan_task_route).
                 waypoints = [tuple(p) for p in closest_task]
-                cost_maps = cost_lookups.get(agent_name) if cost_lookups is not None else None
-                joined, legs_tried = self._plan_task_route(
-                    agent_name, agent_pos, waypoints, all_idle_agents, all_delayed_agents, cost_maps
-                )
+                joined, legs_tried = self._plan_task_route(agent_name, agent_pos, waypoints)
                 if joined is None:
-                    if self.low_level == "sipp":
-                        self._note_blocked_route(agent_name, agent_pos, waypoints, legs_tried)
+                    self._note_blocked_route(agent_name, agent_pos, waypoints, legs_tried)
                     if len(self.token["delayed_agents"]) == 0:
-                        self.deadlock_recovery(
-                            agent_name, agent_pos, all_idle_agents, all_delayed_agents, self.deadlock_radius
-                        )
+                        self.deadlock_recovery(agent_name, agent_pos, self.deadlock_radius)
                     continue
                 last_pos = joined[-1]
                 self.assigned_tasks.add(closest_task_name)
@@ -1741,9 +1474,7 @@ class NeuralATTF:
                 # is never starved.
                 if t < self.token["park_retry_after"].get(agent_name, 0):
                     continue
-                parked = self.go_to_closest_non_task_endpoint(
-                    agent_name, agent_pos, all_idle_agents, all_delayed_agents
-                )
+                parked = self.go_to_closest_non_task_endpoint(agent_name, agent_pos)
                 if not parked:
                     self.token["park_retry_after"][agent_name] = t + self.park_retry_cooldown
 
@@ -1828,8 +1559,6 @@ class NeuralATTF:
                     movers.add(owner)
             if not movers:
                 continue
-            all_idle_agents = {k: v for k, v in self.token["agents"].items() if k != name}
-            all_delayed_agents = [a for a in self.token["delayed_agents"] if a != name]
             # An idle agent that still owns a task (its route could not be planned this
             # step) keeps that assignment while it is nudged aside; it is re-planned from
             # its remaining legs once it is idle again. Only a parking assignment is
@@ -1851,9 +1580,7 @@ class NeuralATTF:
             for target, parking in targets():
                 if not self._statically_reachable(name, pos, target):
                     continue
-                new_path = self.plan(
-                    name, pos, target, all_idle_agents, all_delayed_agents, None, 0, rest_forever=True
-                )
+                new_path = self.plan(name, pos, target, rest_forever=True)
                 if not new_path:
                     continue
                 self.update_ends(pos, name)
@@ -1871,13 +1598,12 @@ class NeuralATTF:
                 self.token["n_replans"] += 1
                 committed = True
                 break
-            if committed or self.low_level != "sipp":
+            if committed:
                 continue
-            # The blocker cannot move. SIPP movers were planned on the assumption that
+            # The blocker cannot move. The movers were planned on the assumption that
             # it would leave after its one-tick hold; that assumption is now false, so
             # their committed paths are invalid: re-plan each of them against the
-            # blocker's (now permanent) footprint before they drive into it. (The grid
-            # low level already treats idle agents as static obstacles when planning.)
+            # blocker's (now permanent) footprint before they drive into it.
             for mover in sorted(movers):
                 if len(self.token["agents"].get(mover, [])) > 1:
                     self._replan_mover(mover)

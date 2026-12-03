@@ -3,7 +3,7 @@
 ::
 
     python scripts/mapd/run_mapd_env.py --tasks config/tasks.yaml --agents config/agents.yaml \\
-        [--map path_planning/maps/2d/2d_mapd.yaml] [--policy neural_attf|token_passing|cplp|greedy] \\
+        [--map path_planning/maps/2d/2d_mapd.yaml] [--policy neural_attf|continuous_neural_attf|token_passing|cplp|greedy] \\
         [--collision-mode hold|report|terminate] [--delay 0.0] [--horizon 2000] [--seed 42] [--gif] [--render]
 
     # a converted Kiva instance: its own agents, 500 random tasks between its task endpoints
@@ -40,7 +40,8 @@ from run_neural_attf import DEFAULT_MAP_YAML, _make_map_mapd, _to_native_yaml  #
 
 from path_planning.agent.agent_types import load_agent_types  # noqa: E402
 from path_planning.envs.mapd import MAPDParallelEnv  # noqa: E402
-from path_planning.envs.mapd.policies import CPLPPolicy, GreedyPolicy, NeuralATTFPolicy, TokenPassingPolicy  # noqa: E402
+from path_planning.envs.mapd.policies import (ContinuousNeuralATTFPolicy, CPLPPolicy, GreedyPolicy,  # noqa: E402
+                                              NeuralATTFPolicy, TokenPassingPolicy)
 from path_planning.tasks import TaskGenerator  # noqa: E402
 from path_planning.utils.util import (points_to_roadmap_frame, read_mapd_from_yaml, set_global_seed,  # noqa: E402
                                       write_to_yaml)
@@ -59,7 +60,10 @@ def add_scenario_args(ap) -> None:
                     help="do not inflate obstacles (point agents; keeps cells beside shelves, e.g. Kiva endpoints, free)")
     ap.add_argument("--observations", choices=("none", "full"), default="none",
                     help="per-agent observations (the shipped policies read none; full is slower)")
-    ap.add_argument("--policy", choices=("neural_attf", "token_passing", "cplp", "greedy"), default="neural_attf")
+    ap.add_argument("--policy", choices=("neural_attf", "continuous_neural_attf", "token_passing", "cplp", "greedy"),
+                    default="neural_attf",
+                    help="neural_attf: grid, point particles; continuous_neural_attf: SIPP, for agents with bodies "
+                         "(--agents) or a continuous roadmap (--continuous)")
     cp = ap.add_argument_group("cplp (Combrink et al.'s continuous-time prioritised planner; equal discs)")
     cp.add_argument("--cplp-radius", type=float, default=None, help="disc radius of point agents (bodies: theirs)")
     cp.add_argument("--cplp-speed", type=float, default=None, help="speed of point agents (default 1; bodies: theirs)")
@@ -148,18 +152,22 @@ def build(args, generator: TaskGenerator | None = None):
             raise SystemExit(f"--preprocess-disk-collision: {error} (--agents / --agent-type)")
         print(f"preprocess_disk_collision: {table} in {table.build_time:.2f} s, {table.nbytes / 1e6:.1f} MB")
     if args.policy == "neural_attf":
-        bodied = generator.agent_types is not None
+        if generator.agent_types is not None or args.continuous or args.preprocess_disk_collision == "exact":
+            raise SystemExit("--policy neural_attf plans point particles on a grid: with --agents, --continuous or "
+                             "--preprocess-disk-collision exact use --policy continuous_neural_attf")
         guidance = {}
         if args.encoder:
-            if bodied:
-                raise SystemExit("--encoder guides the grid low level; agents with bodies plan with SIPP")
             from path_planning.multi_agent_planner.decentralized.neural_attf.encoder import load_encoder
             from path_planning.multi_agent_planner.decentralized.neural_attf.grid_overlay import GridOverlay
             encoder, device = load_encoder(args.encoder)
             guidance = {"encoder": encoder, "device": device, "grid_overlay": GridOverlay(map_)}
-        policy = NeuralATTFPolicy(map_, env.fleet, parking, heuristic_type="manhattan" if discrete else "euclidean",
-                                  low_level="sipp" if bodied else "grid",
-                                  exact_edges=args.preprocess_disk_collision == "exact", **guidance)
+        policy = NeuralATTFPolicy(map_, env.fleet, parking, heuristic_type="manhattan", **guidance)
+    elif args.policy == "continuous_neural_attf":
+        if args.encoder:
+            raise SystemExit("--encoder guides the grid planner: use --policy neural_attf")
+        policy = ContinuousNeuralATTFPolicy(
+            map_, env.fleet, parking, heuristic_type="manhattan" if discrete else "euclidean",
+            exact_edges=args.preprocess_disk_collision == "exact")
     elif args.policy == "token_passing":
         if generator.agent_types is not None:
             raise SystemExit("--policy token_passing plans point agents only (leave out --agents)")

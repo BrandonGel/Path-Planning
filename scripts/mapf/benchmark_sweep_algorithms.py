@@ -103,8 +103,8 @@ def run_neural_attf(backend: str, agent_radius: float, velocity: float, horizon:
     if agent_radius > 0:
         agents = [dict(a, agent=Agent.disc(agent_radius, velocity or None)) for a in agents]
     summary = solve_mapd(map_, agents, tasks, parking, {
-        "heuristic_type": "euclidean", "low_level": "sipp", "horizon": horizon,
-        "neural_attf_options": {"a_star_max_iter": 4000, "alpha": 0.001},
+        "mapf_solver_name": "continuous_neural_attf", "heuristic_type": "euclidean", "horizon": horizon,
+        "continuous_neural_attf_options": {"a_star_max_iter": 4000, "alpha": 0.001},
     }, rng=rng)
     return {
         "runtime": float(summary["algo_time"]),

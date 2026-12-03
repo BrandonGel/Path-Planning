@@ -1,4 +1,4 @@
-"""Neural-ATTF (token passing; SIPP or grid low level) as a policy of ``MAPDParallelEnv``.
+"""Neural-ATTF (token passing on a grid, point particles) as a policy of ``MAPDParallelEnv``.
 
 The planner sees only what the environment hands out: newly released tasks, where every agent stands and
 who was delayed. Each step it re-plans (``NeuralATTF.time_forward``) and an agent is sent its committed path
@@ -10,17 +10,18 @@ from __future__ import annotations
 
 import time
 
-from path_planning.multi_agent_planner.decentralized.neural_attf.neural_attf import NeuralATTF
+from path_planning.multi_agent_planner.decentralized.neural_attf import NeuralATTF
 
 
 class NeuralATTFPolicy:
     """``graph_map``, ``agents`` (the env's ``fleet``) and ``parking`` as for ``NeuralATTF``; the other
-    keyword arguments go to it (``heuristic_type``, ``low_level``, ``timestep_duration``, ...)."""
+    keyword arguments go to it (``heuristic_type``, ``encoder``, ``grid_overlay``, ...)."""
 
     name = "neural_attf"
+    planner_class = NeuralATTF
 
     def __init__(self, graph_map, agents, parking, **planner_kwargs):
-        self.planner = NeuralATTF(graph_map, agents, parking, **planner_kwargs)
+        self.planner = self.planner_class(graph_map, agents, parking, **planner_kwargs)
         self.algo_time = 0.0
         self.paths_sent = 0
         self._synced = set()      # agents whose kept path in the env is their token path (trimmed alike)
@@ -59,6 +60,4 @@ class NeuralATTFPolicy:
     def stats(self) -> dict:
         p = self.planner
         return {"policy": self.name, "algo_time": self.algo_time, "paths_sent": self.paths_sent,
-                "n_replans": p.get_n_replans(),
-                "low_level_iterations": p.get_sipp_iterations(), "low_level_calls": p.get_sipp_calls(),
-                "planner_completed_tasks": p.get_completed_tasks()}
+                "n_replans": p.get_n_replans(), "planner_completed_tasks": p.get_completed_tasks()}

@@ -12,7 +12,7 @@ import numpy as np
 
 from path_planning.agent import Agent
 from path_planning.multi_agent_planner.centralized.sipp.graph_generation import SippGraph
-from path_planning.multi_agent_planner.decentralized.neural_attf.neural_attf import NeuralATTF
+from path_planning.multi_agent_planner.decentralized.continuous_neural_attf.continuous_neural_attf import ContinuousNeuralATTF as NeuralATTF
 from path_planning.utils.util import read_graph_sampler_from_yaml, set_global_seed
 from tests.helpers import MAP_2D
 
@@ -144,7 +144,7 @@ class TestOtherAgentSchedules(unittest.TestCase):
         self.assertEqual(horizons["mover"], 1.0)
 
     def test_vias_are_expanded_with_arc_fraction_timestamps(self):
-        from path_planning.multi_agent_planner.decentralized.neural_attf.neural_attf import _Waypoint
+        from path_planning.multi_agent_planner.decentralized.continuous_neural_attf.continuous_neural_attf import _Waypoint
 
         path = [_Waypoint((0.0, 0.0)), _Waypoint((0.6, 0.4), via=[(0.6, 0.0)]), _Waypoint((0.6, 1.4))]
         obj = self._planner({"me": [(9, 9)], "mover": path})
@@ -154,7 +154,7 @@ class TestOtherAgentSchedules(unittest.TestCase):
         self.assertEqual(horizons["mover"], 1.0)
 
     def test_vias_with_times_keep_the_planners_intra_tick_timing(self):
-        from path_planning.multi_agent_planner.decentralized.neural_attf.neural_attf import _Waypoint
+        from path_planning.multi_agent_planner.decentralized.continuous_neural_attf.continuous_neural_attf import _Waypoint
 
         # Wait at (1, 0) from 0.5 to 0.75 of tick 1, then move to (2, 0) by the tick end.
         path = [_Waypoint((0.0, 0.0)), _Waypoint((2.0, 0.0), via=[(1.0, 0.0), (1.0, 0.0)], via_t=[0.5, 0.75])]
@@ -274,17 +274,17 @@ class TestSippGoalSafeUntil(unittest.TestCase):
 
 class TestPlanTaskRouteJoin(unittest.TestCase):
     def test_join_keeps_the_vias_of_the_tick_that_reaches_a_waypoint(self):
-        from path_planning.multi_agent_planner.decentralized.neural_attf.neural_attf import _Waypoint
+        from path_planning.multi_agent_planner.decentralized.continuous_neural_attf.continuous_neural_attf import _Waypoint
 
         obj = NeuralATTF.__new__(NeuralATTF)
         obj.num_goal_wait_steps = 1
-        obj.low_level = "grid"  # skip the SIPP-only static reachability pre-check
+        obj._statically_reachable = lambda *a: True       # (no roadmap here)
         legs = {
             ((0.0, 0.0), (2.0, 0.0)): [_Waypoint((0.0, 0.0)), _Waypoint((2.0, 0.0), via=[(1.0, 0.0)], via_t=[0.4])],
             ((2.0, 0.0), (2.0, 2.0)): [_Waypoint((2.0, 0.0)), _Waypoint((2.0, 2.0), via=[(2.0, 1.0)], via_t=[0.5])],
         }
         obj.plan = lambda name, s, g, *a, **k: {name: list(legs[(tuple(s), tuple(g))])}
-        joined, n = obj._plan_task_route("a", (0.0, 0.0), [(2.0, 0.0), (2.0, 2.0)], {}, [])
+        joined, n = obj._plan_task_route("a", (0.0, 0.0), [(2.0, 0.0), (2.0, 2.0)])
         self.assertEqual(n, 2)
         self.assertEqual([tuple(p) for p in joined], [(0.0, 0.0), (2.0, 0.0), (2.0, 0.0), (2.0, 2.0), (2.0, 2.0)])
         # Tick 1 reaches (2, 0) through (1, 0) at 0.4: the join must keep that.
@@ -335,7 +335,7 @@ class TestExecutorBodyBackstop(unittest.TestCase):
 
 class TestExecutorTimedWaypoints(unittest.TestCase):
     def test_one_time_sampled_waypoint_per_tick_and_planner_stamps(self):
-        from path_planning.multi_agent_planner.decentralized.neural_attf.neural_attf import _Waypoint
+        from path_planning.multi_agent_planner.decentralized.continuous_neural_attf.continuous_neural_attf import _Waypoint
         from tests.helpers import executor
 
         # Arc budget 10 would swallow both short samples; time-sampled waypoints must

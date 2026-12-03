@@ -12,16 +12,16 @@ import time
 from path_planning.utils.checker import _xyz, check_collision, check_collision_bodies
 from path_planning.utils.util import agents_yaml_to_roadmap_frame
 
-#: The solvers ``solve_mapf`` runs (``neural_attf`` is a MAPD planner: see ``solve_mapd``).
+#: The solvers ``solve_mapf`` runs (the Neural-ATTF planners are MAPD planners: see ``solve_mapd``).
 MAPF_SOLVERS = ("cbs", "icbs", "ccbs", "sipp", "lacam", "lacam_random")
 #: The lifelong MAPD planners ``solve_mapd`` runs (``mapf_solver_name``; default ``neural_attf``).
-MAPD_SOLVERS = ("neural_attf", "token_passing", "cplp")
+MAPD_SOLVERS = ("neural_attf", "continuous_neural_attf", "token_passing", "cplp")
 #: Solvers that take ``Agent`` bodies from the agent dicts.
-BODY_SOLVERS = ("cbs", "icbs", "ccbs", "sipp", "neural_attf")
+BODY_SOLVERS = ("cbs", "icbs", "ccbs", "sipp", "continuous_neural_attf")
 #: Solvers restricted to point particles (agent_radius 0, no ``"agent"``): LaCAM.
 POINT_SOLVERS = ("lacam", "lacam_random")
 #: Of the body solvers, the ones that plan in continuous time: their bodies also carry the speed.
-TIMED_SOLVERS = ("ccbs", "sipp", "neural_attf")
+TIMED_SOLVERS = ("ccbs", "sipp", "continuous_neural_attf")
 
 
 def solver_supports(mapf_solver_name: str, agent_radius: float, agent_velocity: float, road_map_type: str) -> bool:
@@ -60,7 +60,7 @@ def preprocess_disks(map_, agents: list, mapf_solver_config: dict):
     discs (one radius, clearance and speed). Returns the build time in seconds (None: option off).
 
     ``"exact"`` instead of True: the table also holds CPLP's pairwise intervals (exactly when two discs on
-    two moves meet), and SIPP and Neural-ATTF's SIPP low level plan with them (:func:`exact_edges`). Plans
+    two moves meet), and SIPP and continuous Neural-ATTF plan with them (:func:`exact_edges`). Plans
     then differ: an edge is no longer closed whenever another disc is near any part of it."""
     mode = mapf_solver_config.get("preprocess_disk_collision")
     if not mode:
@@ -260,8 +260,11 @@ def solve_mapf(map_, agents,mapf_solver_config:dict) -> Tuple[dict, float]:
 
 def solve_mapd(map_, agents, tasks, non_task_endpoints, mapf_solver_config: dict, rng=None) -> dict:
     """Life-long MAPD, executed by the MAPD environment (``path_planning.envs.mapd``: ``MAPDParallelEnv``),
-    with ``mapf_solver_name`` (see ``MAPD_SOLVERS``): ``"neural_attf"`` (default; ``NeuralATTFPolicy``,
-    token passing with a SIPP or grid low level) or ``"token_passing"`` (``TokenPassingPolicy``: Lodz97's
+    with ``mapf_solver_name`` (see ``MAPD_SOLVERS``): ``"neural_attf"`` (default; ``NeuralATTFPolicy``:
+    Neural-ATTF's token passing on a grid for point particles; ``neural_attf_options`` = more ``NeuralATTF``
+    keyword arguments, e.g. ``encoder`` + ``grid_overlay``) or ``"continuous_neural_attf"``
+    (``ContinuousNeuralATTFPolicy``: the same token passing with a continuous-time SIPP low level, for
+    points or agents with bodies on any roadmap; ``continuous_neural_attf_options``) or ``"token_passing"`` (``TokenPassingPolicy``: Lodz97's
     TP / k-TP / p-TP, and TPTS with ``task_swaps``; point agents on a grid; ``token_passing_options`` = its
     ``k``, ``p_max``, ``pd``, ``p_iter``, ``task_swaps``, ``replan_every_k_delays``, ...) or ``"cplp"``
     (``CPLPPolicy``: Combrink et al.'s continuous-time prioritised planner for equal discs; ``cplp_options`` =
@@ -275,13 +278,12 @@ def solve_mapd(map_, agents, tasks, non_task_endpoints, mapf_solver_config: dict
     ``TaskGenerator`` (``path_planning/tasks``), which creates the tasks as the run goes and says when
     it is finished (its ``mode``); the run uses a copy, so the caller's generator is left as it was (the
     tasks created are in the summary's ``tasks_created``). Config keys: the body as for ``solve_mapf``
-    (``agent`` / ``agent_radius`` / ``agent_velocity`` / ``agent_clearance``), ``low_level`` ("sipp" |
-    "grid"; default "sipp"), ``heuristic_type`` (default "euclidean"), ``horizon`` (ticks, default 2000),
+    (``agent`` / ``agent_radius`` / ``agent_velocity`` / ``agent_clearance``; ``"neural_attf"``, a grid
+    planner for point particles, raises for bodies or a continuous roadmap), ``heuristic_type`` (default "euclidean"), ``horizon`` (ticks, default 2000),
     ``time_limit`` (wall seconds; default none), ``timestep_duration`` (default 1), ``delay_probability``
     (default 0), scheduled delays (``delay_times``, or ``n_delays_per_agent`` with ``delay_interval``: see
     ``MAPDParallelEnv``), ``seed`` (default 0; or pass ``rng``, a ``random.Random``, which then seeds the
-    delays), ``neural_attf_options`` (more ``NeuralATTF`` keyword arguments) and
-    ``preprocess_disk_collision`` (default False; also a ``solve_mapf`` key: sweep the roadmap once for a
+    delays) and ``preprocess_disk_collision`` (default False; also a ``solve_mapf`` key: sweep the roadmap once for a
     fleet of equal discs before planning, see :func:`preprocess_disks`; ``preprocess_time`` in the summary;
     ``"exact"``: with exact pairwise intervals, which SIPP then plans with, as ``sipp_exact_edges`` alone does).
 
@@ -293,6 +295,7 @@ def solve_mapd(map_, agents, tasks, non_task_endpoints, mapf_solver_config: dict
     ``success`` (the target reached, or for an endless stream the run got to its horizon or time limit;
     collision-free) and ``collision`` from the exact check, plus the environment's ``task_stats``."""
     from path_planning.envs.mapd.env import MAPDParallelEnv
+    from path_planning.envs.mapd.policies.continuous_neural_attf import ContinuousNeuralATTFPolicy
     from path_planning.envs.mapd.policies.neural_attf import NeuralATTFPolicy
     from path_planning.envs.mapd.policies.cplp import CPLPPolicy
     from path_planning.envs.mapd.policies.token_passing import TokenPassingPolicy
@@ -300,6 +303,15 @@ def solve_mapd(map_, agents, tasks, non_task_endpoints, mapf_solver_config: dict
     name = mapf_solver_config.get("mapf_solver_name", "neural_attf")
     if name not in MAPD_SOLVERS:
         raise ValueError(f"solve_mapd: mapf_solver_name must be one of {MAPD_SOLVERS}, got {name!r}")
+    if name == "neural_attf":
+        why = ("agent bodies" if (mapf_solver_config.get("agent") is not None
+                                  or (mapf_solver_config.get("agent_radius") or 0.0) > 0
+                                  or any(a.get("agent") is not None for a in agents)) else
+               "a continuous roadmap" if not getattr(map_, "use_discrete_space", False) else
+               'low_level "sipp"' if mapf_solver_config.get("low_level") == "sipp" else None)
+        if why:
+            raise ValueError(f'solve_mapd: "neural_attf" plans point particles on a grid, not {why}: use '
+                             'mapf_solver_name "continuous_neural_attf"')
     agents = with_bodies(list(agents), mapf_solver_config, name)
     dt = float(mapf_solver_config.get("timestep_duration", 1.0))
     horizon = int(mapf_solver_config.get("horizon", 2000))
@@ -318,12 +330,15 @@ def solve_mapd(map_, agents, tasks, non_task_endpoints, mapf_solver_config: dict
     elif name == "token_passing":
         policy = TokenPassingPolicy(map_, agents, non_task_endpoints,
                                     **{"seed": seed, **mapf_solver_config.get("token_passing_options", {})})
+    elif name == "continuous_neural_attf":
+        policy = ContinuousNeuralATTFPolicy(
+            map_, agents, non_task_endpoints, heuristic_type=mapf_solver_config.get("heuristic_type", "euclidean"),
+            timestep_duration=dt, **{"exact_edges": exact_edges(mapf_solver_config),
+                                     **mapf_solver_config.get("continuous_neural_attf_options", {})})
     else:
         policy = NeuralATTFPolicy(map_, agents, non_task_endpoints,
                                   heuristic_type=mapf_solver_config.get("heuristic_type", "euclidean"),
-                                  low_level=mapf_solver_config.get("low_level", "sipp"), timestep_duration=dt,
-                                  **{"exact_edges": exact_edges(mapf_solver_config),
-                                     **mapf_solver_config.get("neural_attf_options", {})})
+                                  **mapf_solver_config.get("neural_attf_options", {}))
     st = time.perf_counter()
     obs, infos = env.reset(seed=seed)
     while env.agents and time.perf_counter() - st < time_limit:

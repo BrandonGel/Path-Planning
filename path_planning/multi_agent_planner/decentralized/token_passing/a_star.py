@@ -1,5 +1,5 @@
 """Space-time A* of Lodz97's Token Passing (``Simulation/CBS/a_star.py``; MIT, (c) 2021 Giacomo Lodigiani,
-see ``LICENSE_Lodz97``), on the grid ``Environment`` of ``neural_attf/cbs.py``.
+see ``LICENSE_Lodz97``), on the grid ``Environment`` of ``neural_attf/CBS/cbs.py``.
 
 States are ``(point, t)``; the open list is ordered by ``(f, h, insertion)``, so among equal ``f`` the state
 nearer the goal goes first; the closed set holds whole states, so a point may be revisited later in time.

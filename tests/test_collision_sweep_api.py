@@ -323,12 +323,14 @@ class TestPreprocessDiskCollision(unittest.TestCase):
             self.assertIn("preprocess_time", runs[1])
             self.assertNotIn("preprocess_time", runs[0])
         agents = [{"name": f"a{i}", "start": s} for i, s in enumerate(STARTS)]
-        runs = [solve_mapd(grid_map(), agents, TASKS, [], {**base, "horizon": 300, "preprocess_disk_collision": on})
+        mapd = {**base, "mapf_solver_name": "continuous_neural_attf", "horizon": 300}
+        runs = [solve_mapd(grid_map(), agents, TASKS, [], {**mapd, "preprocess_disk_collision": on})
                 for on in (False, True)]
         self.assertEqual(runs[0]["completed_tasks"], len(TASKS))
         self.assertEqual(runs[0]["schedule"], runs[1]["schedule"])
         with self.assertRaises(ValueError):                                  # point agents: nothing to preprocess
-            solve_mapd(grid_map(), agents, TASKS, [], {"horizon": 300, "preprocess_disk_collision": True})
+            solve_mapd(grid_map(), agents, TASKS, [], {"mapf_solver_name": "continuous_neural_attf", "horizon": 300,
+                                                       "preprocess_disk_collision": True})
 
 
 class TestExactDepartures(unittest.TestCase):
@@ -471,7 +473,8 @@ class TestExactDepartures(unittest.TestCase):
         self.assertEqual(exact["schedule"], online["schedule"])
         self.assertLessEqual(exact["flowtime"], usual["flowtime"] + 1e-6)
         agents = [{"name": f"a{i}", "start": s} for i, s in enumerate(STARTS)]
-        summary = solve_mapd(grid_map(), agents, TASKS, [], {**base, "horizon": 300, "preprocess_disk_collision": "exact"})
+        summary = solve_mapd(grid_map(), agents, TASKS, [], {**base, "mapf_solver_name": "continuous_neural_attf",
+                                                             "horizon": 300, "preprocess_disk_collision": "exact"})
         self.assertEqual(summary["completed_tasks"], len(TASKS))
         self.assertFalse(summary["collision"])
         with self.assertRaises(ValueError):

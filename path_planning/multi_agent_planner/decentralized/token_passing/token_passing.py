@@ -31,7 +31,7 @@ from __future__ import annotations
 import random
 from collections import defaultdict
 
-from path_planning.multi_agent_planner.decentralized.neural_attf.cbs import Environment
+from path_planning.multi_agent_planner.decentralized.neural_attf.CBS.cbs import Environment
 from path_planning.multi_agent_planner.decentralized.token_passing import a_star
 from path_planning.multi_agent_planner.decentralized.token_passing.markov_chains import MarkovChains
 

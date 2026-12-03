@@ -1,5 +1,5 @@
 """
-Decentralized Neural-ATTF Environment.
+Neural-ATTF's low-level environment (upstream: ``Simulation/CBS/cbs.py``), also used by Token Passing.
 
 Wraps the GraphSampler-based centralized CBS Environment with:
   * dynamic point-keyed obstacles (moving agents) and static point-keyed
@@ -23,7 +23,7 @@ from path_planning.multi_agent_planner.centralized.cbs.cbs import (
     State,
     VertexConstraint,
 )
-from path_planning.multi_agent_planner.decentralized.neural_attf.a_star import AStar
+from path_planning.multi_agent_planner.decentralized.neural_attf.CBS.a_star import AStar
 
 CostMap = Optional[Union[Callable, "object"]]
 

@@ -12,7 +12,7 @@ import pytest
 from path_planning.agent import Agent  # noqa: E402
 from path_planning.common.world.collision_checking.sweep.agent_shape import Rectangle  # noqa: E402
 from path_planning.envs.mapd import MAPDParallelEnv  # noqa: E402
-from path_planning.envs.mapd.policies import GreedyPolicy, NeuralATTFPolicy  # noqa: E402
+from path_planning.envs.mapd.policies import ContinuousNeuralATTFPolicy, GreedyPolicy, NeuralATTFPolicy  # noqa: E402
 from path_planning.tasks import TaskGenerator  # noqa: E402
 from path_planning.utils.checker import check_collision_bodies  # noqa: E402
 from tests.test_neural_attf_shapes import RECT, _room_map  # noqa: E402
@@ -201,7 +201,7 @@ class TestCollisionModes(unittest.TestCase):
 
 class TestNeuralATTFThroughTheEnv(unittest.TestCase):
     """The instance of ``test_neural_attf_shapes.TestEndToEnd`` through the environment with
-    ``NeuralATTFPolicy``: every task completes without overlap, and the env and the planner agree on which
+    ``ContinuousNeuralATTFPolicy`` (bodies, SIPP) and ``NeuralATTFPolicy`` (points, the grid planner): every task completes without overlap, and the env and the planner agree on which
     task finished when (the env counts a task done on arrival, the planner at its next tick)."""
 
     STARTS = [(3.5, 3.5), (17.5, 3.5), (3.5, 11.5), (17.5, 11.5)]
@@ -213,13 +213,18 @@ class TestNeuralATTFThroughTheEnv(unittest.TestCase):
         {"task_name": "t3", "start_time": 2, "waypoints": [(11.5, 10.5), (11.5, 4.5)]},
     ]
 
-    def _compare(self, bodies, low_level="sipp", delay=0.0, dt=1.0):
-        map_ = _room_map(max(b.reach for b in bodies))
-        agents = [{"name": f"a{i}", "start": s, "agent": bodies[i % len(bodies)]} for i, s in enumerate(self.STARTS)]
-        kw = {"heuristic_type": "manhattan", "low_level": low_level, "timestep_duration": dt}
+    def _compare(self, bodies, delay=0.0, dt=1.0):
+        """``bodies``: the fleet's bodies (SIPP), or None for point particles (the grid planner)."""
+        map_ = _room_map(max(b.reach for b in bodies) if bodies else 0.0)
+        agents = [{"name": f"a{i}", "start": s, **({"agent": bodies[i % len(bodies)]} if bodies else {})}
+                  for i, s in enumerate(self.STARTS)]
         env = MAPDParallelEnv(map_, self.TASKS, agents=agents, parking=self.PARKING,
                               config={"dt": dt, "delay_probability": delay, "horizon": 150})
-        policy = NeuralATTFPolicy(map_, agents, self.PARKING, **kw)
+        if bodies:
+            policy = ContinuousNeuralATTFPolicy(map_, agents, self.PARKING, heuristic_type="manhattan",
+                                                timestep_duration=dt)
+        else:
+            policy = NeuralATTFPolicy(map_, agents, self.PARKING, heuristic_type="manhattan")
         _run(env, policy, seed=3)
         self.assertEqual(env.task_book.completed, len(self.TASKS))
         # The planner sees a completion at its next tick, which the ended episode no longer runs for the
@@ -238,8 +243,19 @@ class TestNeuralATTFThroughTheEnv(unittest.TestCase):
     def test_mixed_fleet_with_delays_and_long_ticks(self):
         self._compare([RECT, DISC], delay=0.1, dt=2.0)
 
-    def test_grid_low_level(self):
-        self._compare([Agent(Rectangle(0.8, 0.3))], low_level="grid")
+    def test_points_on_the_grid_planner(self):
+        self._compare(None)
+        self._compare(None, delay=0.1)
+
+    def test_the_grid_planner_is_for_points_on_a_grid(self):
+        from tests.test_collision_sweep_api import build
+
+        agents = [{"name": "a0", "start": self.STARTS[0], "agent": DISC}]
+        with self.assertRaisesRegex(ValueError, "continuous_neural_attf"):       # a body
+            NeuralATTFPolicy(_room_map(), agents, self.PARKING)
+        prm = build("shapely")
+        with self.assertRaisesRegex(ValueError, "continuous_neural_attf"):       # a continuous roadmap
+            NeuralATTFPolicy(prm, [{"name": "a0", "start": tuple(prm.nodes[0].current)}], [])
 
 
 class TestGeneratorAndGreedy(unittest.TestCase):
