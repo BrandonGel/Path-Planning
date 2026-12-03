@@ -1,0 +1,44 @@
+# MAPD dataset generation: scripts/generate/run_mapd_generate.py (-cfg this file; its flags override it).
+# One case = a random map, its roadmap, a fleet with starts, goal locations, parking, and a task stream.
+seed: 42                      # case K uses seed + K
+path: benchmark/mapd          # output root
+num_cases: 10
+num_workers: 1
+generate_new_graph: false     # true: overwrite cases that already exist
+
+map:
+  bounds: [[0, 32], [0, 32]]
+  resolution: 1.0
+  obstacle_density: 0.1       # < 1: fraction of the cells; >= 1: a number of obstacles
+  obs_size: 1.0
+
+roadmap:
+  road_map_type: prm          # grid | prm | cdt | rrg | halton | midpoints | centroids | voronoi
+  use_discrete_space: false   # (grid is always discrete)
+  num_samples: 1000
+  num_neighbors: 13.0
+  min_edge_len: 1.0e-10
+  max_edge_len: 5.0
+  generate_boundary_nodes: false
+
+agents:
+  types: config/agents.yaml   # an agent-types file, or the table itself ({name: {shape, size, max_speed, ...}})
+  fleet: {amr: 3, forklift: 1}   # how many of each type (a plain number: point particles, no types)
+
+locations:
+  goals: 20                   # goal locations, the pool the tasks draw their waypoints from
+  extra_parking: 0            # parking spots besides the starts (every start is a parking spot)
+  min_separation: null        # between any two locations (null: twice the largest agent's reach + half a cell)
+  max_tries: 20               # redraws of a case the largest agent cannot get around, before the error
+
+collision_table:              # precomputed disc collision table (fleets of equal-size discs only)
+  enabled: false
+  exact: false                # also the exact pairwise intervals (SIPP exact_edges)
+
+tasks:
+  count: 50
+  frequency: 0.5              # releases per time unit
+  per_release: 1              # tasks per release
+  distribution: uniform       # uniform | poisson
+  waypoints: [2, 4]           # goal waypoints per task: a number, or [min, max]
+  type_ratio: {amr: 0.6, forklift: 0.2, any: 0.2}   # share of tasks only that type may take (null: all for any)

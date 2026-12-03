@@ -116,11 +116,34 @@ class CollisionBase:
         key = self._disk_key(radius, velocity)
         table = self._disk_tables.get(key)
         if table is None:
-            if self._vertex_index is None:
-                self._vertex_index = {tuple(p): i for i, p in enumerate(self.vertex_positions.tolist())}
+            self._index_vertices()
             table = self._disk_tables[key] = DiskCollisionTable(self, key[0], key[1], chunk)
         if exact:
             table.add_departures()
+        return table
+
+    def _index_vertices(self):
+        if self._vertex_index is None:
+            self._vertex_index = {tuple(p): i for i, p in enumerate(self.vertex_positions.tolist())}
+
+    def save_disk_collision(self, path, radius, velocity=None) -> None:
+        """Write the table built for this sweep radius and speed to ``path`` (``.npz``)."""
+        table = self.disk_table(radius, velocity)
+        if table is None:
+            raise ValueError(f"save_disk_collision: no table for radius {radius}, velocity {velocity}: "
+                             "preprocess_disk_collision first")
+        table.save(path)
+
+    def load_disk_collision(self, path):
+        """Take the table saved at ``path`` (``DiskCollisionTable.save``) instead of building it; it must be
+        for the bound roadmap (``ValueError`` otherwise). Returns it."""
+        from path_planning.common.world.collision_checking.sweep.disk_table import DiskCollisionTable
+
+        if self.vertex_positions is None:
+            raise ValueError("load_disk_collision: bind the roadmap first (set_graph)")
+        table = DiskCollisionTable.load(path, self)
+        self._index_vertices()
+        self._disk_tables[self._disk_key(table.radius, table.velocity)] = table
         return table
 
     @property
