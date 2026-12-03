@@ -9,6 +9,8 @@ import numpy as np
 from path_planning.common.world.collision_checking.sweep.disc_sweep import (
     EdgeDir, move_departure_windows, sweep_paths, wait_departure_windows)
 
+_ID = np.int32          # vertex ids in the table (half the size of the sweep's int64)
+
 
 def edge_durations(V, src, tgt, velocity) -> np.ndarray:
     """How long a move along each edge ``src -> tgt`` (node indices into ``V``) takes at ``velocity``
@@ -82,7 +84,7 @@ class DiskCollisionTable:
       ``radius`` while both are under way). ``wait_departures(v)``: the same for a disc standing at ``v``
       over ``[t1, t2]``: no start in ``(t1 + lo, t2 + hi)``. None until then.
 
-    The arrays are views of the table: do not modify them. ``build_time`` (s), ``n_moves``, ``n_rows`` and
+    The arrays are views of the table: do not modify them (vertex ids are 32-bit). ``build_time`` (s), ``n_moves``, ``n_rows`` and
     ``nbytes`` describe it."""
 
     def __init__(self, backend, radius: float, velocity=None, chunk: int = 20000):
@@ -103,11 +105,11 @@ class DiskCollisionTable:
             return out
 
         moves = swept(np.stack([V[src], V[tgt]], axis=1), 0.0)
-        self._move_vertices = _Segments.of([r[0] for r in moves], (np.int64, float, float))
-        self._move_edges = _Segments.of([r[1] for r in moves], (np.int64, np.int64, float, float))
+        self._move_vertices = _Segments.of([r[0] for r in moves], (_ID, float, float))
+        self._move_edges = _Segments.of([r[1] for r in moves], (_ID, _ID, float, float))
         waits = swept(V[:, None, :], float("inf"))             # (their windows are all (0, inf): not kept)
-        self._wait_vertices = _Segments.of([r[0][:1] for r in waits], (np.int64,))
-        self._wait_edges = _Segments.of([r[1][:2] for r in waits], (np.int64, np.int64))
+        self._wait_vertices = _Segments.of([r[0][:1] for r in waits], (_ID,))
+        self._wait_edges = _Segments.of([r[1][:2] for r in waits], (_ID, _ID))
         self._move_departures = self._wait_departures = None
         self.build_time = time.perf_counter() - started
 
@@ -124,6 +126,8 @@ class DiskCollisionTable:
         V, v = self._V, self.velocity
 
         def kept(rows, lo, hi, hit):
+            if hit.all():                                # (the usual case) the same edges: their ids are shared
+                return _Segments(np.diff(rows.ptr), rows.arrays[0], rows.arrays[1], lo, hi)
             owner = rows.owners()[hit]
             return _Segments(np.bincount(owner, minlength=len(rows.ptr) - 1), rows.arrays[0][hit],
                              rows.arrays[1][hit], lo[hit], hi[hit])
@@ -161,7 +165,8 @@ class DiskCollisionTable:
 
     @property
     def nbytes(self) -> int:
-        return sum(p.nbytes for p in self._parts())
+        arrays = {id(a): a for p in self._parts() for a in (p.ptr, *p.arrays)}      # (shared arrays count once)
+        return sum(a.nbytes for a in arrays.values())
 
     def __repr__(self):
         return (f"DiskCollisionTable(radius={self.radius}, velocity={self.velocity}, moves={self.n_moves}, "
